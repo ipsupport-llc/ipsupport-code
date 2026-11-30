@@ -3298,13 +3298,29 @@ func (m *tuiModel) renderEvent(e uiEvent) []string {
 		d, _ := e.fields["diff"].(string)
 		return m.renderDiff(path, d)
 	case "final":
+		var out []string
 		if c, _ := e.fields["text"].(string); strings.TrimSpace(c) != "" {
-			return append([]string{""}, strings.Split(renderMarkdown(c, m.width), "\n")...)
+			out = append([]string{""}, strings.Split(renderMarkdown(c, m.width), "\n")...)
 		}
+		if madeUp, _ := e.fields["made_up"].(bool); madeUp {
+			out = append(out, cDim.Render("  "+madeUpNote))
+		}
+		return out
 	case "nudge":
+		// Each push says what it is answering. All of them used to read "that's
+		// not working — asking it to rethink", which made a push on a perfectly
+		// good answer look like the model was failing.
 		head := "  ↻ that's not working — asking it to rethink"
 		if idle, _ := e.fields["idle"].(bool); idle {
 			head = "  ↻ it did nothing this turn — pushing it once"
+		}
+		switch why, _ := e.fields["why"].(string); why {
+		case "refusal":
+			head = "  ↻ it answered as if it couldn't work with the files — telling it it can"
+		case "empty":
+			head = "  ↻ it replied with nothing — asking once more"
+		case "collapsed":
+			head = "  ↻ its reply collapsed into repetition — asking it to go on from the last result"
 		}
 		told, _ := e.fields["told"].(string)
 		return append([]string{cToolCall.Render(head)}, m.toldLines("told the model: ", told)...)

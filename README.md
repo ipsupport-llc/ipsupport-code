@@ -898,7 +898,8 @@ The status bar shows `ctx 4.1k/8k` — the size of the last prompt vs. the model
 context window. The window is **auto-detected** from LM Studio's
 `/api/v0/models`; set `llm.context_window` to override (0 disables auto-compact).
 If the configured model isn't loaded, the window of the model that is loaded is
-used until it is, and the agent says so. It also warns once when the model id
+used until it is, and the agent says so. Switching to another model (`/model`)
+drops the old model's size, found or set by hand, and finds the new one's. It also warns once when the model id
 isn't in LM Studio's list, and when a reply comes from a different model than
 the one configured — some servers answer an id they can't resolve with
 whatever model is loaded, without an error.
@@ -1021,7 +1022,9 @@ edit at your own risk.)
   out of `.agent/` once, on first start.
 - **Resilience.** Exponential-backoff retry on transient 5xx/network errors (an
   error the server itself reports mid-stream gets one retry, not the full budget),
-  an idle watchdog that aborts a silently-stalled stream, and a stuck-loop guard.
+  an idle watchdog that aborts a silently-stalled stream (a server that stays
+  silent for the whole window gets twice the wait on the retry, up to four times
+  `idle_timeout_seconds`), and a stuck-loop guard.
 - **Project instructions.** Reads a `CLAUDE.md` / `AGENTS.md` / `.agent/instructions.md`
   from the workspace into the system prompt.
 - **Trace = dataset.** Every step (goal, tool call, observation, final, lesson) is

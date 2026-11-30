@@ -4912,6 +4912,9 @@ func (a *app) runOne(ctx context.Context, goal string) error {
 	} else {
 		fmt.Println("(no final answer — step budget exhausted)")
 	}
+	if tr.MadeUp {
+		fmt.Println(madeUpNote)
+	}
 	if met {
 		fmt.Println("✓ " + goalDoneLine(worked, runs))
 	}
@@ -5526,15 +5529,15 @@ func modelLines(ctx context.Context, act config.LLM, provider string) []string {
 	return out
 }
 
+// madeUpNote is shown under an answer the model ended with its own list of
+// "actions" — cut, since only the program keeps that record (see
+// agent.dropMadeUpRecord).
+const madeUpNote = "(the model ended this answer with its own list of \"actions\" — removed: it was not the program's record of what ran)"
+
 func (a *app) setModel(name string) []string {
-	// Another model has another context size: a size set by hand for the old
-	// one no longer holds, and detection takes over again.
-	if err := a.updateActive(func(l *config.LLM) {
-		if l.Model != name { // the same model re-saved keeps a size set for it
-			l.ContextWindowManual = false
-		}
-		l.Model = name
-	}); err != nil {
+	// Another model has another context size: the old one's, found or set by
+	// hand, no longer holds, and detection takes over again.
+	if err := a.updateActive(func(l *config.LLM) { l.SetModel(name) }); err != nil {
 		return []string{"error: model not saved: " + err.Error()}
 	}
 	a.windowDetected = false
@@ -6590,7 +6593,7 @@ func initLocalModel(reader *bufio.Reader, def config.Config) {
 	l.BaseURL = url
 	l.Model = ask(reader, "Model name", def.LLM.Model)
 	if l.Model != def.LLM.Model {
-		l.ContextWindowManual = false // a size set by hand was the old model's
+		l.ContextWindow, l.ContextWindowManual = 0, false // the size was the old model's
 	}
 	l.APIKey = key
 	if err := config.SaveLocalModel(def.Name, l); err != nil { // preserve any custom name; also (re)activates "local"
@@ -6651,7 +6654,7 @@ func initCloudProvider(reader *bufio.Reader, def config.Config) {
 	l.APIKey = key
 	l.Model = ask(reader, "Model", existing.Model)
 	if l.Model != existing.Model {
-		l.ContextWindowManual = false // a size set by hand was the old model's
+		l.ContextWindow, l.ContextWindowManual = 0, false // the size was the old model's
 	}
 
 	providers := def.Providers

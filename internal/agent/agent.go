@@ -58,6 +58,9 @@ type Transcript struct {
 	// so a LATER resume of the same goal (/goal go) that stumbles again
 	// immediately still lets the give-up judge run — see SetPriorGoalProgress.
 	Productive bool
+	// MadeUp is set when the final answer ended with an "(actions this turn …)"
+	// list the model wrote itself, which was cut from it (see dropMadeUpRecord).
+	MadeUp bool
 }
 
 // Agent holds the wiring for a run. The knowledge base and tracer may be nil.
@@ -695,7 +698,7 @@ func (a *Agent) History() []llm.Message {
 // bumps historyGen (see HistoryGen).
 func (a *Agent) SetHistory(h []llm.Message) {
 	a.historyMu.Lock()
-	a.history = append([]llm.Message(nil), h...)
+	a.history = stripRecords(h)
 	a.historyMu.Unlock()
 	a.historyGen.Add(1)
 }
@@ -785,13 +788,16 @@ func (a *Agent) Compact(ctx context.Context, focus string) (int, error) {
 				b.WriteString("Assistant: " + m.Content + "\n")
 			}
 		}
-		// Checked regardless of role: Compact's OWN digest block (below) is
-		// embedded in a "user"-role summary message, not "assistant" — a later
-		// Compact call must still re-harvest it, or the exact-action records it
-		// carries evaporate the moment the LLM's own prose summary drops them.
-		if d := extractActionsDigest(m.Content); d != "" && !seenDigest[d] {
-			seenDigest[d] = true
-			digests = append(digests, d)
+		// The program's record of what each turn did (llm.Message.Record) —
+		// never the model's prose, which is where a made-up one would be.
+		// Checked regardless of role: a summary this function wrote carries the
+		// records it was made from, and a later compaction keeps them too.
+		if d := m.Record; d != "" {
+			b.WriteString("Recorded by the program: " + d + "\n")
+			if !seenDigest[d] {
+				seenDigest[d] = true
+				digests = append(digests, d)
+			}
 		}
 	}
 	a.historyMu.Unlock()
@@ -810,24 +816,10 @@ func (a *Agent) Compact(ctx context.Context, focus string) (int, error) {
 		return 0, fmt.Errorf("compaction produced no summary (finish_reason=%q) — the conversation was left as it was", reply.FinishReason)
 	}
 	summary := "[Summary of earlier conversation]\n" + reply.Content
-	if len(digests) > 0 {
-		// Starts with actionsDigestMarker (not bespoke wording) so a LATER Compact
-		// call's scan above recognizes and re-harvests this whole block too.
-		// NOT "do not repeat a command marked FAILED, it will fail the same way
-		// again", which is what this said. A command's past failure is an
-		// observation about the state it ran against, not a property of the
-		// command: `go test ./...` fails before the fix and passes after it, and
-		// the old wording told the model never to run it again — directly
-		// against a judge that requires tests to have been RUN. What the record
-		// is actually good for is not blindly REPEATING a failure without
-		// changing anything first.
-		summary += actionsDigestMarker + " — exact record of actions across those turns, kept verbatim regardless of the summary above. A FAILED entry says what went wrong at the time, not that the command is forbidden: don't re-run one unchanged expecting a different result, but DO re-run it once you've addressed the cause (a verification step is worth repeating after a fix):\n" +
-			strings.Join(digests, "\n") + ")"
-	}
 	a.historyMu.Lock()
 	n := len(a.history)
 	a.history = []llm.Message{
-		{Role: "user", Content: summary},
+		{Role: "user", Content: summary, Record: strings.Join(digests, "\n")},
 		{Role: "assistant", Content: "Got it — I have that context."},
 	}
 	a.historyMu.Unlock()
@@ -850,24 +842,55 @@ func compactSystem(focus string) string {
 		"\nGive that priority and detail; compress everything else hard, but still keep whatever is needed to continue the work."
 }
 
-// actionsDigestMarker is the literal marker actionsDigest's writer side always
-// prepends its digest block with, and extractActionsDigest's reader side scans
-// for — a single shared constant so writer and reader can never drift apart.
-// Compact's own digest block (see Compact) is deliberately written with this
-// SAME marker, so a LATER Compact call's scan (which uses extractActionsDigest)
-// re-harvests it too, not just the per-turn digests actionsDigest produces —
-// otherwise Compact's own exact-action records would only ever survive a
-// single compaction.
-const actionsDigestMarker = "\n\n(actions this turn"
+// actionsDigestMarker opens the record actionsDigest writes.
+const actionsDigestMarker = "\n\n" + recordHead
 
-// extractActionsDigest pulls the "(actions this turn — ...)" suffix
-// actionsDigest appends to a remembered entry's content, or "" if it has none.
-func extractActionsDigest(content string) string {
-	i := strings.Index(content, actionsDigestMarker)
-	if i < 0 {
-		return ""
+const recordHead = "(actions this turn"
+
+// dropMadeUpRecord cuts every "(actions this turn …)" paragraph out of a
+// model's reply, reporting whether there was one. Only the program writes that
+// record, and the model is never shown one (see llm.Message.Record), so one in
+// a reply is invented. Reported live: a model shown the program's record at
+// the end of its own past answers began ending replies with one of its own —
+// files written, a commit hash — for turns that ran no tool at all, and the
+// user took it for the program's account of what happened.
+func dropMadeUpRecord(s string) (string, bool) {
+	found := false
+	for from := 0; ; {
+		i := strings.Index(s[from:], recordHead)
+		if i < 0 {
+			return s, found
+		}
+		i += from
+		if line := strings.TrimRight(s[:i], " \t"); line != "" && !strings.HasSuffix(line, "\n") {
+			from = i + len(recordHead) // mid-sentence: the words, not the record
+			continue
+		}
+		rest := ""
+		if end := strings.Index(s[i:], "\n\n"); end >= 0 {
+			rest = s[i+end:]
+		}
+		s = strings.TrimRight(strings.TrimRight(s[:i], " \t\n")+rest, " \t\n")
+		found = true
+		from = 0
 	}
-	return strings.TrimSpace(content[i:])
+}
+
+// stripRecords takes the program's records out of a history saved before they
+// moved to llm.Message.Record: they sat at the end of the model's answers (and
+// of a compaction summary), which is what the model learned to copy. Whether a
+// given list there was the program's or the model's own can no longer be told
+// apart, so neither is kept.
+func stripRecords(h []llm.Message) []llm.Message {
+	out := append([]llm.Message(nil), h...)
+	for i, m := range out {
+		if m.Role == "assistant" || (m.Role == "user" && strings.HasPrefix(m.Content, "[Summary of earlier conversation]")) {
+			if j := strings.Index(m.Content, actionsDigestMarker); j >= 0 {
+				out[i].Content = strings.TrimRight(m.Content[:j], " \t\n")
+			}
+		}
+	}
+	return out
 }
 
 // inTaskTrimRatio is how full the estimated prompt must be (relative to
@@ -1108,9 +1131,10 @@ func (a *Agent) remember(goal, sent, final string, msgs []llm.Message) {
 	if a.detached.Load() {
 		return
 	}
-	entry := final + actionsDigest(msgs, a.reg) + steersDigest(msgs)
+	entry := final + steersDigest(msgs)
+	record := actionsDigest(msgs, a.reg)
 	if a.archiver != nil {
-		a.archiver.Archive(goal, entry) // the archive is for the user to search: the goal as they typed it
+		a.archiver.Archive(goal, entry+record) // the archive is for the user to search: the goal as they typed it
 	}
 	a.notesMu.Lock() // the notes this message carries are delivered now — see turnNote
 	if a.sentNotes > len(a.notes) {
@@ -1119,7 +1143,7 @@ func (a *Agent) remember(goal, sent, final string, msgs []llm.Message) {
 	a.notes, a.sentNotes = a.notes[a.sentNotes:], 0
 	a.notesMu.Unlock()
 	a.historyMu.Lock()
-	a.appendHistoryLocked(llm.User(sent), llm.Message{Role: "assistant", Content: entry})
+	a.appendHistoryLocked(llm.User(sent), llm.Message{Role: "assistant", Content: entry, Record: strings.TrimSpace(record)})
 	a.historyMu.Unlock()
 }
 
@@ -1373,6 +1397,8 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 	lastSig := ""             // signature of the previous turn's tool calls (loop detection)
 	acted := false            // did the model call any tool this run?
 	actedSinceReturn := false // acted since the last goal re-feed (don't burn a return on no progress)
+	idleReturns := 0          // re-feeds in a row the model answered without a single tool call
+	idleStopped := false      // the goal loop gave up on those (maxIdleReturns)
 	// hadProductiveTurn distinguishes "attempted some tool call" (acted) from
 	// "at least one turn actually succeeded, wasn't a repeat" — a stuck-stop
 	// where EVERY turn failed/repeated has acted=true too (a failed call still
@@ -1448,7 +1474,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 		if err != nil && ctx.Err() == nil && !degenerateNudged && llm.IsDegenerateOutput(err) {
 			slog.Debug("degenerate turn", a.debugArgs("step", step+1, "err", err)...)
 			msgs = append(msgs, llm.User(degenerateNudge))
-			a.emit("nudge", map[string]any{"told": degenerateNudge})
+			a.emit("nudge", map[string]any{"why": "collapsed", "told": degenerateNudge})
 			degenerateNudged = true
 			continue
 		}
@@ -1583,6 +1609,8 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				continue
 			}
 			clean, suggest := splitSuggestion(assistant.Content)
+			clean, madeUp := dropMadeUpRecord(clean)
+			tr.MadeUp = madeUp
 			// Reported live: a single genuinely empty reply (no content, no tool
 			// calls) on the very first turn — before anything productive happened —
 			// used to finalize the WHOLE run immediately, goal or not, with no retry
@@ -1592,7 +1620,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			// treatment before being accepted as a real (if silent) answer.
 			if !a.planMode.Load() && !emptyNudged && !acted && strings.TrimSpace(clean) == "" {
 				msgs = append(msgs, llm.User(emptyReplyNudge))
-				a.emit("nudge", map[string]any{"told": emptyReplyNudge})
+				a.emit("nudge", map[string]any{"why": "empty", "told": emptyReplyNudge})
 				emptyNudged = true
 				continue
 			}
@@ -1601,7 +1629,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			// via tools this run. Push back once, hard, before accepting it.
 			if !a.planMode.Load() && !refusalNudged && !acted && looksLikeRefusal(clean) {
 				msgs = append(msgs, llm.User(refusalNudge))
-				a.emit("nudge", map[string]any{"told": refusalNudge})
+				a.emit("nudge", map[string]any{"why": "refusal", "told": refusalNudge})
 				refusalNudged = true
 				continue
 			}
@@ -1681,6 +1709,11 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 					}
 					verdict, missing := a.judgeGoal(ctx, why, a.target(goal, msgs), clean+actionsDigest(msgs, a.reg)+a.priorGapNote(returns, goal), msgs)
 					verdict = askOnlyOnAQuestion(verdict, clean)
+					if returns > 0 && !actedSinceReturn {
+						idleReturns++ // the last re-feed bought no tool call at all
+					} else {
+						idleReturns = 0
+					}
 					// Reported live: the judge's own decision (a separate LLM call)
 					// was entirely invisible in the debug log for its two NORMAL
 					// verdicts — only its failure ("goal judge failed") and
@@ -1715,7 +1748,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 						// back, the goal stands, and no return is spent.
 						asked, lastMissing = true, missing
 						a.emit("judge", map[string]any{"ask": missing})
-					} else if lastMissing = missing; returns < a.maxReturns {
+					} else if lastMissing = missing; idleReturns >= maxIdleReturns && returns < a.maxReturns {
+						idleStopped = true // (with the budget spent anyway, the usual note says it)
+					} else if returns < a.maxReturns {
 						returns++
 						actedSinceReturn, idleNudged = false, false
 						told := goalReturn(a.target(goal, msgs), missing)
@@ -1740,7 +1775,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			// normal finalize path. Still gated on acted, though: a run where
 			// NOTHING ever happened (the empty-reply case just above) is better
 			// described by its own more specific message than by this one.
-			goalStalled := a.maxReturns > 0 && acted && !goalMet && !asked
+			goalStalled := a.maxReturns > 0 && acted && !goalMet && !asked && !idleStopped
 			if asked {
 				tr.Asked = lastMissing
 			}
@@ -1775,6 +1810,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			} else if goalStalled {
 				clean += "\n\n(note: the goal was not confirmed complete — `/goal go` to keep pushing.)"
 			}
+			if idleStopped {
+				clean += fmt.Sprintf("\n\n(stopped: the goal was sent back %d times in a row and each time the model answered without using a tool — it is not getting anywhere. `/goal go` to push again, or try a stronger model with /model.)", idleReturns)
+			}
 			tr.Final = clean
 			tr.Messages = msgs
 			tr.Returns, tr.GoalMet = returns, goalMet
@@ -1786,7 +1824,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				tr.Missing = lastMissing
 			}
 			tr.PromptTokens = promptTokens
-			a.emit("final", map[string]any{"text": clean, "suggest": suggest})
+			a.emit("final", map[string]any{"text": clean, "suggest": suggest, "made_up": tr.MadeUp})
 			a.remember(goal, sent, clean, msgs)
 			return tr, nil
 		}
@@ -1888,6 +1926,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 	tr.Stopped = true // ran out of steps before a clean answer
 	tr.Returns = returns
 	clean, suggest := splitSuggestion(lastAssistantContent(msgs))
+	clean, tr.MadeUp = dropMadeUpRecord(clean)
 	judgeResult := clean
 	if strings.TrimSpace(clean) == "" {
 		// Reported live: a task that burns its whole step budget on turns that
@@ -1918,7 +1957,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 	clean += goalEndNote(a.maxReturns, met, asked, missing)
 	tr.Final = clean
 	tr.PromptTokens = promptTokens
-	a.emit("final", map[string]any{"text": clean, "suggest": suggest, "exhausted": true})
+	a.emit("final", map[string]any{"text": clean, "suggest": suggest, "exhausted": true, "made_up": tr.MadeUp})
 	a.remember(goal, sent, clean, msgs)
 	return tr, nil
 }
@@ -2046,6 +2085,12 @@ func splitSuggestion(text string) (clean, suggestion string) {
 	}
 	return strings.TrimRight(trimmed[:nl], " \n"), suggestion
 }
+
+// maxIdleReturns is how many goal re-feeds in a row may each end with no tool
+// call before the goal loop stops. Reported live: told to write two files, a
+// model answered in prose seven times in 25 seconds, each answer judged not
+// done and re-fed, with 248 re-feeds still to go, until the user cancelled.
+const maxIdleReturns = 3
 
 // DefaultMaxStuckTurns is how many consecutive unproductive turns (every call
 // failed, or the exact same call(s) repeated) trigger the rethink nudge (and,
@@ -2199,7 +2244,7 @@ const emptyReplyNudge = `Your last reply was empty — no answer and no tool cal
 // refusalNudge is the one forceful push-back when a chat model dodges an action
 // task — pasting file contents or claiming it can't touch the filesystem —
 // instead of using its tools.
-const refusalNudge = `You changed nothing — you only described changes or pasted file contents. You are NOT a plain chat model here: you are an agent with working tools in THIS session — file (write/edit/append), run, git — that modify real files on disk, and the user has authorized them. Do not paste file contents, and never say you lack file access (it is false). Make every change now by calling the file tool (write or edit) for each file, then run anything relevant and report the real result.`
+const refusalNudge = `You answered as if you could not work with the files here. You can: you are an agent with working tools in THIS session — file (read/write/edit/append), run, git — that act on real files on disk, and the user has authorized them. If the request needs a change, make it now with those tools and report the real result. If it needs none — a question, something to look at or show — answer it, using the tools to read what you need. Never claim an action you did not take with a tool.`
 
 // idleNudge is the single push for a model that re-reads the goal after a re-feed
 // but then finishes without touching a tool — do the next step, don't just stop.
@@ -2834,12 +2879,16 @@ func judgeSystemWith(criteria string) string {
 func (a *Agent) SetJudgeCriteria(text string) { a.judgeCriteria = text }
 
 // looksLikeRefusal reports whether a no-tool-call reply is a chat model dodging
-// the work — pasting file/code in a fence, or claiming it can't reach the
-// filesystem — rather than a real answer. Used only to push back once.
+// the work — claiming it can't reach the filesystem, or handing the user files
+// to copy in themselves — rather than a real answer. Used only to push back once.
+//
+// A code block alone is not a dodge, though it used to count as one. Reported
+// live: asked to show what it had made, a model showed it in a code block —
+// the answer that was asked for — and was told it "changed nothing" and to make
+// every change now with the file tool. There was nothing to change, so it said
+// it was creating the files and invented a record of doing so; that happened on
+// one plain question after another ("show me", "and?").
 func looksLikeRefusal(s string) bool {
-	if strings.Contains(s, "```") { // pasted file/code instead of writing it
-		return true
-	}
 	low := strings.ToLower(s)
 	for _, p := range refusalMarkers {
 		if strings.Contains(low, p) {

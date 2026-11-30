@@ -702,3 +702,17 @@ func TestWireAPITypoIsAnError(t *testing.T) {
 		t.Errorf("a workspace's wire_api stopped the load: %v", err)
 	}
 }
+
+// Reported live: a provider switched from a 272k-token model to a 64k one kept
+// 272k on disk. The size goes with the model it was found or set for.
+func TestSetModelDropsTheOldModelsWindow(t *testing.T) {
+	l := LLM{Model: "big", ContextWindow: 272000, ContextWindowManual: true}
+	l.SetModel("big")
+	if l.ContextWindow != 272000 || !l.ContextWindowManual {
+		t.Errorf("the same model lost its size: %+v", l)
+	}
+	l.SetModel("small")
+	if l.Model != "small" || l.ContextWindow != 0 || l.ContextWindowManual {
+		t.Errorf("after a switch = %+v, want small with no size", l)
+	}
+}

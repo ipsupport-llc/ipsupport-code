@@ -4915,6 +4915,7 @@ func (a *app) runOne(ctx context.Context, goal string) error {
 	if tr.MadeUp {
 		fmt.Println(madeUpNote)
 	}
+	a.windowUnknownNote() // logged as a warning on stderr (see unsaid)
 	if met {
 		fmt.Println("✓ " + goalDoneLine(worked, runs))
 	}
@@ -5527,6 +5528,22 @@ func modelLines(ctx context.Context, act config.LLM, provider string) []string {
 		out = append(out, "  (none reported)")
 	}
 	return out
+}
+
+// windowUnknownNote says, once per model, that nothing has found the active
+// model's context size: until one is set, a long task is not trimmed to fit
+// and the session is not compacted. A switch to another model drops the old
+// model's size (config.LLM.SetModel), and a server that reports none would
+// otherwise leave that unsaid.
+func (a *app) windowUnknownNote() []string {
+	act := a.activeLLM()
+	if act.ContextWindow > 0 || (a.isLocal() && act.LMStudio()) {
+		return nil // known, or LM Studio, whose window is read once the model is loaded
+	}
+	if a.client != nil && a.client.FoundWindow() > 0 {
+		return nil
+	}
+	return a.unsaid([]string{fmt.Sprintf("the context size of %s is unknown, so a long task is not trimmed to fit — set it in /config (context window)", act.Model)})
 }
 
 // madeUpNote is shown under an answer the model ended with its own list of

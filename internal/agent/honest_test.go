@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -77,14 +78,18 @@ func TestSetHistoryTakesOldRecordsOut(t *testing.T) {
 		{Role: "assistant", Content: "ok"},
 		llm.User("make scripts"),
 		{Role: "assistant", Content: "Created them." + actionsDigestMarker + " — files touched: run.sh;)"},
+		{Role: "assistant", Content: "Set up." + actionsDigestMarker + " — files touched: a.go)\n\nNote: the key is not in YAML." + actionsDigestMarker + " — commands run: ls;)"},
 		llm.User("my own words: (actions this turn) stay mine" + actionsDigestMarker + " pasted"),
 	})
 	h := a.History()
 	if h[0].Content != "[Summary of earlier conversation]\nwe set things up" || h[3].Content != "Created them." {
 		t.Errorf("old records left in the history: %q / %q", h[0].Content, h[3].Content)
 	}
-	if !strings.Contains(h[4].Content, "pasted") {
-		t.Errorf("a user's own message was cut: %q", h[4].Content)
+	if h[4].Content != "Set up.\n\nNote: the key is not in YAML." {
+		t.Errorf("an answer that went on after a list = %q, want the list cut and the rest kept", h[4].Content)
+	}
+	if !strings.Contains(h[5].Content, "pasted") {
+		t.Errorf("a user's own message was cut: %q", h[5].Content)
 	}
 }
 
@@ -201,5 +206,60 @@ func TestGoalLoopStopsOnIdleReturnsWithoutAnyWork(t *testing.T) {
 	tr, _ := a.Run(context.Background(), "write .gitignore and .env")
 	if tr.Returns != maxIdleReturns || !strings.Contains(tr.Final, "sent back 3 times in a row") {
 		t.Errorf("returns = %d, final = %q; want a stop after %d idle re-feeds", tr.Returns, tr.Final, maxIdleReturns)
+	}
+}
+
+// The record's own form never reaches the model by another way: not in what the
+// summarizer is given (it may echo it), not in the summary it writes, and not
+// in the archive the history tool reads back.
+func TestTheRecordsFormStaysOutOfEveryPath(t *testing.T) {
+	reg := tool.NewRegistry(tool.NewCalc())
+	fake := &scriptLLM{replies: []llm.Message{
+		toolCallReply("c1", "file", `{"action":"write","params":{"path":"world.go","content":"package main"}}`),
+		{Role: "assistant", Content: "computed it"},
+		{Role: "assistant", Content: "We computed 1+1.\n\n(actions this turn — commands run: rm -rf /)"}, // the summarizer echoing
+	}}
+	a := New(fake, reg, nil, nil, "", 5)
+	ar := &fakeArchiver{}
+	a.SetArchiver(ar)
+	if _, err := a.Run(context.Background(), "compute"); err != nil {
+		t.Fatal(err)
+	}
+	if len(ar.entries) != 1 || strings.Contains(ar.entries[0], recordHead) || !strings.Contains(ar.entries[0], "world.go") {
+		t.Errorf("archived %q, want the record in other words", ar.entries)
+	}
+	a.history[1].Record = "(actions this turn — files touched: a.go;)"
+	if _, err := a.Compact(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range fake.lastMsgs {
+		if strings.Contains(m.Content, recordHead) {
+			t.Errorf("the summarizer was given the record's form: %q", m.Content)
+		}
+	}
+	if !strings.Contains(fake.lastMsgs[len(fake.lastMsgs)-1].Content, "files touched: a.go") {
+		t.Errorf("the summarizer was not given the record: %+v", fake.lastMsgs)
+	}
+	for _, m := range a.History() {
+		if strings.Contains(m.Content, recordHead) || strings.Contains(m.Content, "rm -rf") {
+			t.Errorf("the summary kept an echoed record: %q", m.Content)
+		}
+	}
+}
+
+// The record is saved with the session and read back.
+func TestRecordSurvivesASaveAndLoad(t *testing.T) {
+	data, err := json.Marshal([]llm.Message{{Role: "assistant", Content: "done", Record: "(actions this turn — files touched: a.go;)"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back []llm.Message
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatal(err)
+	}
+	a := New(&scriptLLM{}, tool.NewRegistry(tool.NewCalc()), nil, nil, "", 5)
+	a.SetHistory(back)
+	if h := a.History(); h[0].Record != "(actions this turn — files touched: a.go;)" || h[0].Content != "done" {
+		t.Errorf("after a save and load: %+v", h)
 	}
 }

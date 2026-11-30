@@ -708,6 +708,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.cancel = nil
 		m.retry = nil
+		for _, n := range m.app.windowUnknownNote() {
+			m.push(cErr.Render("  ⚠ " + n))
+		}
 		m.restoreSteers()                                  // steering notes belonged to the run that just ended
 		m.planTask = m.app.mode() == modePlan              // the mode the run ended in: a switch it took mid-task counts, whatever order the events arrive in
 		m.applyPendingMode()                               // a shift+tab the run never took applies now, before the next task

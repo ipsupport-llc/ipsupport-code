@@ -883,7 +883,8 @@ credential): then control comes back with the question, the goal stands, and you
 reply carries it on. A question the agent could answer by looking is sent back
 to it as missing work. If a re-fed model then finishes without doing
 any work, it gets **one** push to act before the loop gives up (turn it off with
-`config set goal_nudge false`). And when the loop stops without the judge ever
+`config set goal_nudge false`). Three re-feeds in a row that each end without a
+single tool call stop the loop too, and it says so. And when the loop stops without the judge ever
 confirming success, it says so plainly — *"goal not confirmed complete, `/goal go`
 to keep pushing"* — instead of implying it's done.
 

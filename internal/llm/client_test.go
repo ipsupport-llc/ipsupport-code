@@ -1358,3 +1358,36 @@ func TestReadTimedOut(t *testing.T) {
 		t.Error("a dial that failed is not a quiet server")
 	}
 }
+
+// A stream that started and then went quiet is not a slow server: the wait
+// does not grow for it.
+func TestAStalledStreamDoesNotGrowTheWait(t *testing.T) {
+	var reqs int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"he"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		if atomic.AddInt32(&reqs, 1) == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+			}
+			return
+		}
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"llo"}}]}`+"\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cl := NewOpenAIClient(config.LLM{BaseURL: srv.URL, Model: "fake", RetryAttempts: 3})
+	cl.idle = 40 * time.Millisecond
+	if _, err := cl.Chat(context.Background(), []Message{User("hi")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := cl.waitIdle(); got != 40*time.Millisecond {
+		t.Errorf("wait after a stalled stream = %v, want the setting", got)
+	}
+}

@@ -66,7 +66,9 @@ type Message struct {
 	IsError bool
 	// Record is the program's own account of what a remembered turn did —
 	// files written, commands run and how they ended — kept with the session
-	// for compaction. Like the fields above it never reaches the model. It used
+	// for compaction. Like the fields above it is never sent with the
+	// conversation (a compaction summary is made from it, and the history
+	// tool's archive keeps a copy in other words). It used
 	// to be appended to the model's own answer in the history, and a weak model
 	// that saw such a list in its past answers began writing one itself, for
 	// actions it never took.
@@ -377,7 +379,8 @@ func (c *OpenAIClient) waitIdle() time.Duration {
 	return c.idle << c.slower.Load()
 }
 
-// silentError is a request the server let go quiet for the whole idle window.
+// silentError is a request the server gave no response to for the whole idle
+// window — a server still reading the prompt, as far as the client can tell.
 type silentError struct{ msg string }
 
 func (e *silentError) Error() string { return e.msg }
@@ -834,7 +837,9 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 			case errors.As(err, &re), errors.As(err, &de), errors.As(err, &pe):
 				return m, err, false // model looping — a retry won't help
 			case stalled() || readTimedOut(err):
-				return Message{}, &silentError{fmt.Sprintf("llm stream stalled (no data for %s)", idle)}, true
+				// Not a silentError: a stream that started and then stopped is a
+				// server that went away mid-reply, which a longer wait won't fix.
+				return Message{}, fmt.Errorf("llm stream stalled (no data for %s)", idle), true
 			default:
 				// A mid-stream read error (connection reset, unexpected EOF) is a
 				// transient network problem — retry, unless the USER cancelled.

@@ -793,7 +793,7 @@ func (a *Agent) Compact(ctx context.Context, focus string) (int, error) {
 		// Checked regardless of role: a summary this function wrote carries the
 		// records it was made from, and a later compaction keeps them too.
 		if d := m.Record; d != "" {
-			b.WriteString("Recorded by the program: " + d + "\n")
+			b.WriteString("Recorded by the program" + recordBody(d) + "\n")
 			if !seenDigest[d] {
 				seenDigest[d] = true
 				digests = append(digests, d)
@@ -815,7 +815,8 @@ func (a *Agent) Compact(ctx context.Context, focus string) (int, error) {
 	if strings.TrimSpace(reply.Content) == "" {
 		return 0, fmt.Errorf("compaction produced no summary (finish_reason=%q) — the conversation was left as it was", reply.FinishReason)
 	}
-	summary := "[Summary of earlier conversation]\n" + reply.Content
+	recap, _ := dropMadeUpRecord(reply.Content) // a summarizer that echoed the record's form
+	summary := "[Summary of earlier conversation]\n" + recap
 	a.historyMu.Lock()
 	n := len(a.history)
 	a.history = []llm.Message{
@@ -846,6 +847,12 @@ func compactSystem(focus string) string {
 const actionsDigestMarker = "\n\n" + recordHead
 
 const recordHead = "(actions this turn"
+
+// recordBody is a record without the "(actions this turn" wrapper — the
+// " — files touched: …; commands run: …;" part — for text the model reads.
+func recordBody(record string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(record), recordHead), ")")
+}
 
 // dropMadeUpRecord cuts every "(actions this turn …)" paragraph out of a
 // model's reply, reporting whether there was one. Only the program writes that
@@ -880,14 +887,13 @@ func dropMadeUpRecord(s string) (string, bool) {
 // moved to llm.Message.Record: they sat at the end of the model's answers (and
 // of a compaction summary), which is what the model learned to copy. Whether a
 // given list there was the program's or the model's own can no longer be told
-// apart, so neither is kept.
+// apart, so neither is kept; the rest of the message is (a made-up list was
+// found mid-answer in a real session, with the answer going on after it).
 func stripRecords(h []llm.Message) []llm.Message {
 	out := append([]llm.Message(nil), h...)
 	for i, m := range out {
 		if m.Role == "assistant" || (m.Role == "user" && strings.HasPrefix(m.Content, "[Summary of earlier conversation]")) {
-			if j := strings.Index(m.Content, actionsDigestMarker); j >= 0 {
-				out[i].Content = strings.TrimRight(m.Content[:j], " \t\n")
-			}
+			out[i].Content, _ = dropMadeUpRecord(m.Content)
 		}
 	}
 	return out
@@ -1132,9 +1138,15 @@ func (a *Agent) remember(goal, sent, final string, msgs []llm.Message) {
 		return
 	}
 	entry := final + steersDigest(msgs)
-	record := actionsDigest(msgs, a.reg)
+	record := strings.TrimSpace(actionsDigest(msgs, a.reg))
 	if a.archiver != nil {
-		a.archiver.Archive(goal, entry+record) // the archive is for the user to search: the goal as they typed it
+		archived := entry
+		if record != "" {
+			// The history tool reads this back to the model, so not in the
+			// form of the record it must never write itself (see dropMadeUpRecord).
+			archived += "\n\n[the program's record of this task" + recordBody(record) + "]"
+		}
+		a.archiver.Archive(goal, archived) // the archive is for the user to search: the goal as they typed it
 	}
 	a.notesMu.Lock() // the notes this message carries are delivered now — see turnNote
 	if a.sentNotes > len(a.notes) {
@@ -1143,7 +1155,7 @@ func (a *Agent) remember(goal, sent, final string, msgs []llm.Message) {
 	a.notes, a.sentNotes = a.notes[a.sentNotes:], 0
 	a.notesMu.Unlock()
 	a.historyMu.Lock()
-	a.appendHistoryLocked(llm.User(sent), llm.Message{Role: "assistant", Content: entry, Record: strings.TrimSpace(record)})
+	a.appendHistoryLocked(llm.User(sent), llm.Message{Role: "assistant", Content: entry, Record: record})
 	a.historyMu.Unlock()
 }
 
@@ -1641,7 +1653,8 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			//
 			// While goal mode is on, the JUDGE decides — every time, on every
 			// ending. The only things that finish a goal are an explicit DONE, the
-			// TTL running out, and the user.
+			// TTL running out, the user, and a model that keeps answering re-feeds
+			// without a tool call (maxIdleReturns).
 			//
 			// This used to be gated on `acted`, on the argument that a run calling
 			// no tool is a chat reply and shouldn't be dragged into the loop. The
@@ -1735,7 +1748,8 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 					// out, nor because the user turned it off — but because the judge
 					// couldn't speak. A judge that can't answer has confirmed nothing;
 					// silence is not acceptance. The only things that end goal pursuit
-					// are an explicit DONE, the TTL, and the user (/goal off).
+					// are an explicit DONE, the TTL, the user (/goal off), and re-feeds
+					// that buy no tool call (maxIdleReturns).
 					if verdict == judgeDone {
 						goalMet = true // only an explicit DONE marks the goal verifiably met
 						a.emit("judge", map[string]any{"done": true})

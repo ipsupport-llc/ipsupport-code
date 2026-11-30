@@ -11251,3 +11251,29 @@ func TestPlainRunSaysAMadeUpListWasCut(t *testing.T) {
 		t.Errorf("printed %q, want the answer without the list, and the note", out)
 	}
 }
+
+// With no size found for the model, the user is told once that long tasks are
+// not trimmed — a model switch drops the old size, and some servers report none.
+func TestUnknownWindowIsSaidOnce(t *testing.T) {
+	kb, _ := knowledge.Open("")
+	cfg := config.Default()
+	cfg.Workspace = t.TempDir()
+	cfg.Providers = map[string]config.LLM{"lab": {BaseURL: "http://127.0.0.1:1/v1", Model: "m", APIKey: "k"}}
+	cfg.Provider = "lab"
+	a := &app{cfg: cfg, workspace: cfg.Workspace, kb: kb, reader: bufio.NewReader(strings.NewReader(""))}
+	if err := a.wire(); err != nil {
+		t.Fatal(err)
+	}
+	if n := a.windowUnknownNote(); len(n) != 1 || !strings.Contains(n[0], "context size of m is unknown") {
+		t.Fatalf("note = %q", n)
+	}
+	if n := a.windowUnknownNote(); n != nil {
+		t.Errorf("said again: %q", n)
+	}
+	p := a.cfg.Providers["lab"]
+	p.Model, p.ContextWindow = "m2", 32000
+	a.cfg.Providers["lab"] = p
+	if n := a.windowUnknownNote(); n != nil {
+		t.Errorf("said with a size known: %q", n)
+	}
+}

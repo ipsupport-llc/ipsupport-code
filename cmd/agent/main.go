@@ -407,7 +407,7 @@ func applyModelFlag(cfg *config.Config, spec string) error {
 		return nil
 	}
 	if cfg.Provider == "" || cfg.Provider == "local" {
-		cfg.LLM.Model = spec
+		cfg.LLM.SetModel(spec) // the saved model's size is not this one's
 		return nil
 	}
 	providers := make(map[string]config.LLM, len(cfg.Providers)+1) // a copy: the loaded map may be shared
@@ -415,7 +415,7 @@ func applyModelFlag(cfg *config.Config, spec string) error {
 		providers[k] = v
 	}
 	p := providers[cfg.Provider]
-	p.Model = spec
+	p.SetModel(spec)
 	providers[cfg.Provider] = p
 	cfg.Providers = providers
 	return nil
@@ -4912,6 +4912,12 @@ func (a *app) runOne(ctx context.Context, goal string) error {
 	} else {
 		fmt.Println("(no final answer — step budget exhausted)")
 	}
+	if tr.MadeUp {
+		fmt.Println(madeUpNote)
+	}
+	for _, n := range a.windowUnknownNote() {
+		fmt.Fprintln(os.Stderr, "⚠ "+n)
+	}
 	if met {
 		fmt.Println("✓ " + goalDoneLine(worked, runs))
 	}
@@ -5526,15 +5532,31 @@ func modelLines(ctx context.Context, act config.LLM, provider string) []string {
 	return out
 }
 
+// windowUnknownNote says, once per model, that nothing has found the active
+// model's context size: until one is set, a long task is not trimmed to fit
+// and the session is not compacted. A switch to another model drops the old
+// model's size (config.LLM.SetModel), and a server that reports none would
+// otherwise leave that unsaid.
+func (a *app) windowUnknownNote() []string {
+	act := a.activeLLM()
+	if act.ContextWindow > 0 || (a.isLocal() && act.LMStudio()) {
+		return nil // known, or LM Studio, whose window is read once the model is loaded
+	}
+	if a.client != nil && a.client.FoundWindow() > 0 {
+		return nil
+	}
+	return a.unsaid([]string{fmt.Sprintf("the context size of %s is unknown, so a long task is not trimmed to fit — set it in /config (context window)", act.Model)})
+}
+
+// madeUpNote is shown under an answer the model ended with its own list of
+// "actions" — cut, since only the program keeps that record (see
+// agent.dropMadeUpRecord).
+const madeUpNote = "(the model wrote its own list of \"actions\" in this task — removed: it was not the program's record of what ran)"
+
 func (a *app) setModel(name string) []string {
-	// Another model has another context size: a size set by hand for the old
-	// one no longer holds, and detection takes over again.
-	if err := a.updateActive(func(l *config.LLM) {
-		if l.Model != name { // the same model re-saved keeps a size set for it
-			l.ContextWindowManual = false
-		}
-		l.Model = name
-	}); err != nil {
+	// Another model has another context size: the old one's, found or set by
+	// hand, no longer holds, and detection takes over again.
+	if err := a.updateActive(func(l *config.LLM) { l.SetModel(name) }); err != nil {
 		return []string{"error: model not saved: " + err.Error()}
 	}
 	a.windowDetected = false
@@ -6590,7 +6612,7 @@ func initLocalModel(reader *bufio.Reader, def config.Config) {
 	l.BaseURL = url
 	l.Model = ask(reader, "Model name", def.LLM.Model)
 	if l.Model != def.LLM.Model {
-		l.ContextWindowManual = false // a size set by hand was the old model's
+		l.ContextWindow, l.ContextWindowManual = 0, false // the size was the old model's
 	}
 	l.APIKey = key
 	if err := config.SaveLocalModel(def.Name, l); err != nil { // preserve any custom name; also (re)activates "local"
@@ -6651,7 +6673,7 @@ func initCloudProvider(reader *bufio.Reader, def config.Config) {
 	l.APIKey = key
 	l.Model = ask(reader, "Model", existing.Model)
 	if l.Model != existing.Model {
-		l.ContextWindowManual = false // a size set by hand was the old model's
+		l.ContextWindow, l.ContextWindowManual = 0, false // the size was the old model's
 	}
 
 	providers := def.Providers

@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1093,12 +1096,16 @@ func TestChatStalledStreamRetriable(t *testing.T) {
 		first := hits == 1
 		mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
+		if first {
+			io.WriteString(w, `data: {"choices":[{"delta":{"content":"o"}}]}`+"\n\n") // the reply has started…
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			time.Sleep(300 * time.Millisecond) // …then goes silent → watchdog should fire
+			return
+		}
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
-		}
-		if first {
-			time.Sleep(300 * time.Millisecond) // go silent → watchdog should fire
-			return
 		}
 		io.WriteString(w, `data: {"choices":[{"delta":{"content":"ok"}}]}`+"\n\n")
 		io.WriteString(w, "data: [DONE]\n\n")
@@ -1242,5 +1249,226 @@ func TestSetTuningAppliesToTheNextRequest(t *testing.T) {
 	}
 	if body["temperature"] != 0.7 || body["max_tokens"] != float64(500) || body["reasoning_effort"] != "low" {
 		t.Fatalf("request body %v", body)
+	}
+}
+
+// A server that takes longer than the idle window to say anything — a small
+// model reading a long prompt — must not be cut off at the same point on every
+// retry. Reported live: four retries, each waiting the same 90s, each ending
+// the same way. Here every request needs ~70ms of silence; the window starts at
+// 40ms, so the first try times out and the second, given 80ms, gets through.
+func TestChatWaitsLongerAfterASilentTry(t *testing.T) {
+	var reqs int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet { // the model list: none here
+			http.NotFound(w, r)
+			return
+		}
+		atomic.AddInt32(&reqs, 1)
+		select {
+		case <-time.After(70 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"done"}}]}`+"\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cl := NewOpenAIClient(config.LLM{BaseURL: srv.URL, Model: "fake", RetryAttempts: 3})
+	cl.idle = 40 * time.Millisecond
+	var said []string
+	cl.OnRetry = func(_ int, _ time.Duration, why string) { said = append(said, why) }
+	m, err := cl.Chat(context.Background(), []Message{User("hi")}, nil)
+	if err != nil {
+		t.Fatalf("Chat: %v (retries said %q)", err, said)
+	}
+	if m.Content != "done" {
+		t.Errorf("content = %q, want done", m.Content)
+	}
+	if n := atomic.LoadInt32(&reqs); n != 2 {
+		t.Errorf("requests = %d, want 2: one cut off, one given a longer wait", n)
+	}
+	if len(said) != 1 || !strings.Contains(said[0], "next try waits up to 80ms") {
+		t.Errorf("retry note = %q, want it to say the next try waits longer", said)
+	}
+	if got := cl.waitIdle(); got != 80*time.Millisecond {
+		t.Errorf("wait after success = %v, want it kept at 80ms for the next, longer prompt", got)
+	}
+}
+
+// The wait grows to four times the setting and no further.
+func TestWaitIdleStopsGrowing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet { // the model list: none here
+			http.NotFound(w, r)
+			return
+		}
+		select { // never answers in time
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	cl := NewOpenAIClient(config.LLM{BaseURL: srv.URL, Model: "fake", RetryAttempts: 4})
+	cl.idle = 10 * time.Millisecond
+	if _, err := cl.Chat(context.Background(), []Message{User("hi")}, nil); err == nil {
+		t.Fatal("Chat against a server that never answers should fail")
+	}
+	if got := cl.waitIdle(); got != 40*time.Millisecond {
+		t.Errorf("wait = %v, want 40ms (4× the setting, no more)", got)
+	}
+}
+
+// Every bound on a quiet server follows the longer wait, not only the watchdog:
+// the connection's own read deadline would otherwise cut a longer try off at
+// the configured window, and so would the transport's header timeout.
+func TestTheLongerWaitReachesTheConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			defer c.Close()
+			time.Sleep(time.Second)
+		}
+	}()
+	cl := NewOpenAIClient(config.LLM{IdleTimeoutSeconds: 10})
+	tr := cl.hc.Transport.(*http.Transport)
+	if tr.ResponseHeaderTimeout < cl.idle<<maxSlower {
+		t.Errorf("header timeout %v would cut off a try given up to %v", tr.ResponseHeaderTimeout, cl.idle<<maxSlower)
+	}
+	conn, err := tr.DialContext(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	dc := conn.(*deadlineConn)
+	cl.slower.Store(1)
+	if got := dc.idle(); got != 20*time.Second {
+		t.Errorf("the connection's read deadline = %v after one silent try, want 20s", got)
+	}
+}
+
+func TestReadTimedOut(t *testing.T) {
+	if !readTimedOut(&url.Error{Op: "Post", URL: "x", Err: fmt.Errorf("read: %w", os.ErrDeadlineExceeded)}) {
+		t.Error("a read deadline is the server going quiet")
+	}
+	if readTimedOut(&url.Error{Op: "Post", URL: "x", Err: &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}}) {
+		t.Error("a dial that timed out is not a quiet server")
+	}
+	if !readTimedOut(&url.Error{Op: "Post", URL: "x", Err: &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}}) {
+		t.Error("a read that timed out is")
+	}
+}
+
+// A stream that started and then went quiet is not a slow server: the wait
+// does not grow for it.
+func TestAStalledStreamDoesNotGrowTheWait(t *testing.T) {
+	var reqs int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"he"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		if atomic.AddInt32(&reqs, 1) == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+			}
+			return
+		}
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"llo"}}]}`+"\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cl := NewOpenAIClient(config.LLM{BaseURL: srv.URL, Model: "fake", RetryAttempts: 3})
+	cl.idle = 40 * time.Millisecond
+	if _, err := cl.Chat(context.Background(), []Message{User("hi")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := cl.waitIdle(); got != 40*time.Millisecond {
+		t.Errorf("wait after a stalled stream = %v, want the setting", got)
+	}
+}
+
+// A gateway that sends its headers at once and nothing until the model starts
+// is still reading the prompt: that silence grows the wait like no response.
+func TestHeadersThenSilenceGrowsTheWait(t *testing.T) {
+	var reqs int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		atomic.AddInt32(&reqs, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.(http.Flusher).Flush()
+		select {
+		case <-time.After(70 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"done"}}]}`+"\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cl := NewOpenAIClient(config.LLM{BaseURL: srv.URL, Model: "fake", RetryAttempts: 3})
+	cl.idle = 40 * time.Millisecond
+	m, err := cl.Chat(context.Background(), []Message{User("hi")}, nil)
+	if err != nil || m.Content != "done" {
+		t.Fatalf("Chat = %q, %v", m.Content, err)
+	}
+	if n := atomic.LoadInt32(&reqs); n != 2 {
+		t.Errorf("requests = %d, want 2", n)
+	}
+}
+
+// What the program keeps about a turn is never sent, in either wire format.
+func TestTheRecordIsNeverSent(t *testing.T) {
+	for _, wire := range []config.WireAPI{"chat", "responses"} {
+		var body string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			body = string(b)
+			http.Error(w, "no", http.StatusBadRequest)
+		}))
+		cl := NewOpenAIClient(config.LLM{BaseURL: srv.URL, Model: "fake", WireAPI: wire, RetryAttempts: 1})
+		cl.Chat(context.Background(), []Message{User("hi"), {Role: "assistant", Content: "done", Record: "SECRET-RECORD"}, User("next")}, nil)
+		srv.Close()
+		if body == "" || strings.Contains(body, "SECRET-RECORD") {
+			t.Errorf("%s: request body %q, want it sent without the record", wire, body)
+		}
+	}
+}
+
+// With no retry left, the wait still grows for the next request: the next turn
+// would be cut off the same way.
+func TestTheWaitGrowsWithoutARetry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+		}
+	}))
+	defer srv.Close()
+	cl := NewOpenAIClient(config.LLM{BaseURL: srv.URL, Model: "fake", RetryAttempts: 1})
+	cl.idle = 20 * time.Millisecond
+	if _, err := cl.Chat(context.Background(), []Message{User("hi")}, nil); err == nil {
+		t.Fatal("want the one try to time out")
+	}
+	if got := cl.waitIdle(); got != 40*time.Millisecond {
+		t.Errorf("wait for the next request = %v, want 40ms", got)
 	}
 }

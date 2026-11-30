@@ -110,6 +110,18 @@ type LLM struct {
 	Extra map[string]any `json:"-"`
 }
 
+// SetModel switches to another model. A context size, found or set by hand,
+// belongs to the model it was found for, so it goes with the old one and is
+// detected again. Reported live: a provider switched from a 272k-token model to
+// a 64k one kept 272k on disk, and nothing would trim before the server
+// refused the prompt. The same model saved again keeps its size.
+func (l *LLM) SetModel(name string) {
+	if l.Model != name {
+		l.ContextWindow, l.ContextWindowManual = 0, false
+	}
+	l.Model = name
+}
+
 // WireAPI is a connection's request format — see LLM.WireAPI.
 type WireAPI string
 

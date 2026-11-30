@@ -213,10 +213,7 @@ func (a *app) addProviderFields(name, rawURL, model, key string) (string, error)
 	before, had := a.cfg.Providers[name]
 	p := before
 	p.BaseURL = u
-	if m := strings.TrimSpace(model); m != p.Model {
-		p.Model = m
-		p.ContextWindowManual = false // another model, another size: detect it again
-	}
+	p.SetModel(strings.TrimSpace(model)) // another model, another size: detect it again
 	if k := strings.TrimSpace(key); k != "" {
 		p.APIKey = k
 	}

@@ -16,6 +16,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -63,6 +64,15 @@ type Message struct {
 	// write the report" without re-parsing prose, and the goal judge was being
 	// shown a failed write's intended content as though it had been written.
 	IsError bool
+	// Record is the program's own account of what a remembered turn did —
+	// files written, commands run and how they ended — kept with the session
+	// for compaction. Like the fields above it is never sent with the
+	// conversation (a compaction summary is made from it, and the history
+	// tool's archive keeps a copy in other words). It used
+	// to be appended to the model's own answer in the history, and a weak model
+	// that saw such a list in its past answers began writing one itself, for
+	// actions it never took.
+	Record string
 }
 
 // Chatter is the one-method abstraction over any chat model with tool calling.
@@ -108,6 +118,10 @@ type OpenAIClient struct {
 	// (LM Studio idle, connection still open) fails fast instead of hanging
 	// forever. Set once at construction; tests shorten it before use.
 	idle time.Duration
+	// slower is how many times the wait has been doubled (see waitIdle): a
+	// request the server let go silent for the whole window is retried with a
+	// longer one, since the same wait would only end the same way.
+	slower atomic.Int32
 
 	// maxRespTk caps the tokens one turn may generate before we abort it. A turn
 	// producing far more than the context window has stopped making progress —
@@ -194,11 +208,11 @@ func (c *OpenAIClient) loopDetectionOff() bool {
 // is monotonic, so on a laptop suspend it counts from RESUME, not during sleep.)
 type deadlineConn struct {
 	net.Conn
-	idle time.Duration
+	idle func() time.Duration
 }
 
 func (c *deadlineConn) Read(b []byte) (int, error) {
-	_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle()))
 	return c.Conn.Read(b)
 }
 
@@ -225,7 +239,8 @@ func NewOpenAIClient(c config.LLM) *OpenAIClient {
 	if c.IdleTimeoutSeconds > 0 {
 		idle = time.Duration(c.IdleTimeoutSeconds) * time.Second
 	}
-	cl := &OpenAIClient{
+	var cl *OpenAIClient
+	cl = &OpenAIClient{
 		baseURL: strings.TrimRight(c.BaseURL, "/"),
 		model:   c.Model,
 		apiKey:  c.APIKey,
@@ -244,14 +259,14 @@ func NewOpenAIClient(c config.LLM) *OpenAIClient {
 					if err != nil {
 						return nil, err
 					}
-					return &deadlineConn{Conn: cn, idle: idle}, nil
+					return &deadlineConn{Conn: cn, idle: cl.waitIdle}, nil
 				},
 				ForceAttemptHTTP2:     true,
 				MaxIdleConns:          100,
 				IdleConnTimeout:       60 * time.Second, // drop pooled conns so a post-sleep zombie isn't reused
 				TLSHandshakeTimeout:   30 * time.Second,
 				ExpectContinueTimeout: 1 * time.Second,
-				ResponseHeaderTimeout: idle, // no response headers within the idle window → abort
+				ResponseHeaderTimeout: idle << maxSlower, // the longest wait waitIdle can reach; the watchdog holds the current one
 			},
 		},
 		idle:      idle,
@@ -350,11 +365,42 @@ func maxResponseTokens(ctxWindow int) int {
 // heartbeats does not hang the task.
 const prefillCap = 10 * time.Minute
 
+// maxSlower caps how often waitIdle doubles: four times the configured wait.
+const maxSlower = 2
+
+// waitIdle is the idle window a request gets now: the configured one, doubled
+// for each request the server has let go silent for the whole window (up to
+// maxSlower). Reported live: a small model behind a remote gateway took longer
+// than 90s to read a ~27k-token prompt and sent nothing meanwhile; every retry
+// waited the same 90s and was cut off the same way, four times, until the user
+// gave up. The longer wait stays for this client's life — the next prompt is
+// only longer.
+func (c *OpenAIClient) waitIdle() time.Duration {
+	return c.idle << c.slower.Load()
+}
+
+// silentError is a request the server gave no response to for the whole idle
+// window — a server still reading the prompt, as far as the client can tell.
+type silentError struct{ msg string }
+
+func (e *silentError) Error() string { return e.msg }
+
+// readTimedOut reports deadlineConn's own read deadline firing — the same
+// silence as the watchdog's, whichever of the two noticed it first. Not any
+// timeout: a dial that timed out is an unreachable server, not a quiet one.
+func readTimedOut(err error) bool {
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return false
+	}
+	return errors.Is(err, os.ErrDeadlineExceeded)
+}
+
 // startIdleWatchdog cancels the request if neither the response nor any stream
-// chunk arrives within c.idle. It returns a tick func the reader calls on each
+// chunk arrives within waitIdle. It returns a tick func the reader calls on each
 // chunk to push the deadline back; the goroutine exits when ctx is done.
 func (c *OpenAIClient) startIdleWatchdog(ctx context.Context, cancel context.CancelFunc) func() {
-	d := c.idle
+	d := c.waitIdle()
 	reset := make(chan struct{}, 1)
 	go func() {
 		t := time.NewTimer(d)
@@ -521,6 +567,15 @@ func (c *OpenAIClient) roundTrip(ctx context.Context, buf []byte, t *tuning, res
 			return msg, nil
 		}
 		lastErr = err
+		// Grown even when no retry follows: the next request — the next turn,
+		// with an even longer prompt — would be cut off the same way.
+		var quiet *silentError
+		grew := false
+		if errors.As(err, &quiet) && ctx.Err() == nil {
+			if n := c.slower.Load(); n < maxSlower && c.slower.CompareAndSwap(n, n+1) {
+				grew = true
+			}
+		}
 		if !retriable || ctx.Err() != nil || attempt == maxAttempts {
 			break
 		}
@@ -534,8 +589,12 @@ func (c *OpenAIClient) roundTrip(ctx context.Context, buf []byte, t *tuning, res
 		}
 		c.rollbackCompletionCount(reqCompl) // undo only this attempt's own bumped estimate
 		wait := backoff(attempt)
+		why := err.Error()
+		if grew {
+			why += fmt.Sprintf(" — the next try waits up to %s", c.waitIdle())
+		}
 		if c.OnRetry != nil {
-			c.OnRetry(attempt, wait, err.Error())
+			c.OnRetry(attempt, wait, why)
 		}
 		select {
 		case <-ctx.Done():
@@ -710,6 +769,7 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	idle := c.waitIdle()
 	tick := c.startIdleWatchdog(reqCtx, cancel)
 
 	// stalled reports a watchdog-induced cancel (vs. the user cancelling ctx), so
@@ -739,8 +799,8 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		if stalled() {
-			return Message{}, fmt.Errorf("llm timed out (no response for %s)", c.idle), true
+		if stalled() || readTimedOut(err) {
+			return Message{}, &silentError{fmt.Sprintf("llm timed out (no response for %s)", idle)}, true
 		}
 		return Message{}, err, true // network hiccup — retry
 	}
@@ -769,7 +829,10 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 	promptEstimate := len(buf) / 4
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		start := time.Now()
+		var heard atomic.Bool // anything after the headers, data or keep-alive
+		data := func() { heard.Store(true); tick() }
 		alive := func() {
+			heard.Store(true)
 			if time.Since(start) < prefillCap {
 				tick()
 			}
@@ -778,7 +841,7 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 		if responses {
 			parse = c.parseResponsesStream
 		}
-		m, err := parse(resp.Body, tick, alive, c.respCap(), reqCompl, promptEstimate)
+		m, err := parse(resp.Body, data, alive, c.respCap(), reqCompl, promptEstimate)
 		if err != nil {
 			var re *runawayError
 			var de *degenerateOutputError
@@ -786,8 +849,14 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 			switch {
 			case errors.As(err, &re), errors.As(err, &de), errors.As(err, &pe):
 				return m, err, false // model looping — a retry won't help
-			case stalled():
-				return Message{}, fmt.Errorf("llm stream stalled (no data for %s)", c.idle), true
+			case (stalled() || readTimedOut(err)) && !heard.Load():
+				// Headers, then nothing: a gateway that answers at once and
+				// streams only when the model starts — still reading the prompt.
+				return Message{}, &silentError{fmt.Sprintf("llm timed out (no response for %s)", idle)}, true
+			case stalled() || readTimedOut(err):
+				// Not a silentError: a stream that started and then stopped is a
+				// server that went away mid-reply, which a longer wait won't fix.
+				return Message{}, fmt.Errorf("llm stream stalled (no data for %s)", idle), true
 			default:
 				// A mid-stream read error (connection reset, unexpected EOF) is a
 				// transient network problem — retry, unless the USER cancelled.

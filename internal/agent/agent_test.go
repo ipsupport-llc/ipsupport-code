@@ -726,10 +726,10 @@ func TestActionsDigestKeepsLatestOutcomeOnRetry(t *testing.T) {
 	}
 }
 
-// The whole point of the digest: cross-run memory must know which files were
-// actually created, not just whatever the model chose to say in its one-line
-// final answer.
-func TestActionsDigestCarriesAcrossRuns(t *testing.T) {
+// The program keeps its record of what a turn did with the session, but never
+// shows it to the model. Reported live: a model shown that record at the end of
+// its own past answers began writing one itself, for actions it never took.
+func TestTheRecordStaysOffTheModelsPrompt(t *testing.T) {
 	reg := tool.NewRegistry(tool.NewCalc())
 	fake := &scriptLLM{replies: []llm.Message{
 		toolCallReply("c1", "file", `{"action":"write","params":{"path":"world.go","content":"package main"}}`),
@@ -745,14 +745,19 @@ func TestActionsDigestCarriesAcrossRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var sawDigest bool
 	for _, m := range fake.lastMsgs {
-		if strings.Contains(m.Content, "world.go") && strings.Contains(m.Content, "actions this turn") {
-			sawDigest = true
+		if strings.Contains(m.Content, "actions this turn") {
+			t.Errorf("2nd run's prompt shows the model the program's record: %q", m.Content)
 		}
 	}
-	if !sawDigest {
-		t.Errorf("2nd run's prompt is missing the files-touched digest from run 1: %+v", fake.lastMsgs)
+	var kept bool
+	for _, m := range a.History() {
+		if m.Role == "assistant" && strings.Contains(m.Record, "world.go") {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Errorf("the session lost run 1's record of writing world.go: %+v", a.History())
 	}
 }
 
@@ -770,7 +775,7 @@ func TestArchiverReceivesEveryRememberedTurn(t *testing.T) {
 	reg := tool.NewRegistry(tool.NewCalc())
 	fake := &scriptLLM{replies: []llm.Message{
 		toolCallReply("c1", "file", `{"action":"write","params":{"path":"world.go","content":"package main"}}`),
-		{Role: "assistant", Content: "created world.go"},
+		{Role: "assistant", Content: "created it"}, // the path only in the program's record
 	}}
 	a := New(fake, reg, nil, nil, "", 5)
 	ar := &fakeArchiver{}
@@ -917,9 +922,16 @@ func TestCompactPreservesActionDigestsVerbatim(t *testing.T) {
 	if _, err := a.Compact(context.Background(), ""); err != nil {
 		t.Fatal(err)
 	}
+	var told string
+	for _, m := range fake.lastMsgs {
+		told += m.Content
+	}
+	if !strings.Contains(told, "go mod init rl_hero_go") {
+		t.Errorf("the summarizer was not given the record to summarize from: %q", told)
+	}
 	var got string
 	for _, m := range a.history {
-		got += m.Content
+		got += m.Content + m.Record
 	}
 	if !strings.Contains(got, "go mod init rl_hero_go") {
 		t.Errorf("compacted history lost the action digest entirely: %q", got)
@@ -958,7 +970,7 @@ func TestCompactDigestSurvivesSecondCompaction(t *testing.T) {
 
 	var got string
 	for _, m := range a.history {
-		got += m.Content
+		got += m.Content + m.Record
 	}
 	if !strings.Contains(got, "rm -rf build") {
 		t.Errorf("exact command record lost after a second compaction: %q", got)
@@ -1137,7 +1149,6 @@ func TestRunNamesTheOutputCapWhenTheModelWasCutOffMidReply(t *testing.T) {
 
 func TestLooksLikeRefusal(t *testing.T) {
 	refusals := []string{
-		"Here are the files:\n```\ncode\n```",
 		"I don't have access to your files, copy them manually.",
 		"Как языковая модель, я не имею доступа к файловой системе.",
 	}
@@ -1146,7 +1157,9 @@ func TestLooksLikeRefusal(t *testing.T) {
 			t.Errorf("looksLikeRefusal(%q) = false, want true", s)
 		}
 	}
-	ok := []string{"Added a /health endpoint; tests pass.", "Done — wrote main.py and ran the tests."}
+	ok := []string{"Added a /health endpoint; tests pass.", "Done — wrote main.py and ran the tests.",
+		// What "show me the scripts" asks for — a code block is an answer, not a dodge.
+		"Here they are:\n```\n-rwxr-xr-x  run.sh\n-rwxr-xr-x  setup.sh\n```"}
 	for _, s := range ok {
 		if looksLikeRefusal(s) {
 			t.Errorf("looksLikeRefusal(%q) = true, want false", s)
@@ -3295,25 +3308,22 @@ func TestCompactWithoutFocusKeepsTheOriginalInstruction(t *testing.T) {
 	}
 }
 
-// The action digests are appended after the model has answered, so no focus,
-// however aggressive, can drop the record of what was actually done. This is the
-// whole reason the digests exist (see Compact): a weak model told to summarize
-// retries of a failing command blurred away the failure, and the next task
-// repeated it. A steer must not reopen that hole.
+// The records are kept by the program, not written by the summarizer, so no
+// focus, however aggressive, can drop the record of what was actually done.
 func TestCompactFocusCannotDropTheActionDigests(t *testing.T) {
 	reg := tool.NewRegistry(tool.NewCalc())
 	a := New(&scriptLLM{}, reg, nil, nil, "", 5)
 	a.history = []llm.Message{
 		llm.User("set the module up"),
-		{Role: "assistant", Content: "done" + actionsDigestMarker +
-			" — commands run: go mod init x — FAILED: go.mod already exists;)"},
+		{Role: "assistant", Content: "done",
+			Record: "(actions this turn — commands run: go mod init x — FAILED: go.mod already exists;)"},
 	}
 	if _, err := a.Compact(context.Background(), "only mention the HTTP handler, nothing else"); err != nil {
 		t.Fatal(err)
 	}
 	joined := ""
 	for _, m := range a.history {
-		joined += m.Content
+		joined += m.Record
 	}
 	if !strings.Contains(joined, "go.mod already exists") {
 		t.Errorf("a focus dropped the verbatim action record:\n%s", joined)
@@ -5321,7 +5331,7 @@ func TestRememberedTurnRecordsARecoveredCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := a.History()
-	if len(h) == 0 || !strings.Contains(h[len(h)-1].Content, "touch x") {
+	if len(h) == 0 || !strings.Contains(h[len(h)-1].Record, "touch x") {
 		t.Errorf("remembered turn %+v lacks the command that ran", h)
 	}
 }
@@ -5350,7 +5360,7 @@ func TestTheDigestSaysARefusedCommandDidNotRun(t *testing.T) {
 		t.Fatal("sanity: plan mode ran a command")
 	}
 	h := a.History()
-	got := h[len(h)-1].Content
+	got := h[len(h)-1].Record
 	for _, want := range []string{"touch x — NOT run: plan mode is ON", "make y — NOT run: plan mode is ON"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("remembered %q lacks %q", got, want)

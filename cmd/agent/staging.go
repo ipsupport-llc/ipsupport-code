@@ -382,12 +382,7 @@ func (m *tuiModel) applyStaged(e stagedEdit) (cmd tea.Cmd, rewire, ok bool) {
 		}
 		return m.detectWindowCmd(), false, err == nil
 	case "model":
-		if err := a.updateConnection(e.prov, func(l *config.LLM) {
-			if l.Model != e.value {
-				l.ContextWindowManual = false
-			}
-			l.Model = e.value
-		}); err != nil {
+		if err := a.updateConnection(e.prov, func(l *config.LLM) { l.SetModel(e.value) }); err != nil {
 			fail(err)
 			return nil, true, ok
 		}

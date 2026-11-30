@@ -11145,3 +11145,200 @@ func TestModelFlagCopilotStaysOffDisk(t *testing.T) {
 		}
 	}
 }
+
+// Reported live: /model on a provider moved it from a 272k-token model to a
+// 64k one and kept 272k on disk, so nothing would trim before the server
+// refused the prompt. The saved size goes with the old model.
+func TestSetModelForgetsTheOldModelsWindow(t *testing.T) {
+	setHome(t, t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	ws := t.TempDir()
+	if err := config.SaveProviders("lab", map[string]config.LLM{"lab": {BaseURL: "http://127.0.0.1:1/v1", Model: "big", APIKey: "k", ContextWindow: 272000}}); err != nil {
+		t.Fatal(err)
+	}
+	a, cleanup, err := build(ws, "", nil, false, bufio.NewReader(strings.NewReader("")), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	a.setModel("small")
+	c, err := config.Load(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := c.Providers["lab"]; p.Model != "small" || p.ContextWindow != 0 {
+		t.Errorf("saved lab = %q with window %d, want small with none (to be found again)", p.Model, p.ContextWindow)
+	}
+}
+
+// Each push says what it answers; a push on a refusal no longer reads as the
+// model failing ("that's not working"), and a cut list of made-up actions is
+// said under the answer.
+func TestNudgeAndMadeUpRender(t *testing.T) {
+	m := &tuiModel{width: 100}
+	for why, want := range map[string]string{
+		"refusal":   "couldn't work with the files",
+		"empty":     "replied with nothing",
+		"collapsed": "collapsed into repetition",
+		"":          "that's not working",
+	} {
+		got := stripAnsi(strings.Join(m.renderEvent(uiEvent{kind: "nudge", fields: map[string]any{"why": why, "told": "x"}}), " "))
+		if !strings.Contains(got, want) {
+			t.Errorf("nudge %q renders %q, want %q", why, got, want)
+		}
+	}
+	got := stripAnsi(strings.Join(m.renderEvent(uiEvent{kind: "final", fields: map[string]any{"text": "Done.", "made_up": true}}), " "))
+	if !strings.Contains(got, "Done.") || !strings.Contains(got, "its own list of") {
+		t.Errorf("final with a cut list renders %q", got)
+	}
+	if got := stripAnsi(strings.Join(m.renderEvent(uiEvent{kind: "final", fields: map[string]any{"text": "Done."}}), " ")); strings.Contains(got, "its own list of") {
+		t.Errorf("plain final renders the note: %q", got)
+	}
+}
+
+// Editing a provider's model in the form drops the old model's size too.
+func TestEditingAProvidersModelDropsItsWindow(t *testing.T) {
+	m := panelModel(t)
+	m.app.cfg.Providers = map[string]config.LLM{"mylab": {BaseURL: "https://lab.example.com/v1", APIKey: "k", Model: "m1", ContextWindow: 100000}}
+	if _, err := m.app.addProviderFields("mylab", "https://lab.example.com/v1", "m1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if w := m.app.cfg.Providers["mylab"].ContextWindow; w != 100000 {
+		t.Fatalf("the same model lost its size: %d", w)
+	}
+	if _, err := m.app.addProviderFields("mylab", "https://lab.example.com/v1", "m2", ""); err != nil {
+		t.Fatal(err)
+	}
+	if w := m.app.cfg.Providers["mylab"].ContextWindow; w != 0 {
+		t.Errorf("window after a model change = %d, want none", w)
+	}
+}
+
+// A model picked in /config while a task runs is saved when it ends — without
+// the old model's size.
+func TestStagedModelPickDropsTheOldWindow(t *testing.T) {
+	m := busyPanel(t)
+	m.app.cfg.LLM.ContextWindow = 50000
+	cursorOn(m, "model")
+	m.configActivate()
+	m.Update(pickListMsg{items: manyItems(3), epoch: m.app.modelEpoch.Load()})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter}) // model-00
+	m.cancel = nil
+	m.applyPendingConfig()
+	if c := reload(t); c.LLM.Model != "model-00" || c.LLM.ContextWindow != 0 {
+		t.Errorf("saved %q with window %d, want model-00 with none", c.LLM.Model, c.LLM.ContextWindow)
+	}
+}
+
+// Without the screen, the note about a cut list is printed under the answer.
+func TestPlainRunSaysAMadeUpListWasCut(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Done.\n\n(actions this turn — files touched: a.go)"}}]}`)
+	}))
+	defer srv.Close()
+	kb, _ := knowledge.Open("")
+	cfg := config.Default()
+	cfg.Workspace = t.TempDir()
+	cfg.LLM.BaseURL, cfg.LLM.Model = srv.URL, "fake"
+	cfg.ReflectDisabled = true
+	a := &app{cfg: cfg, workspace: cfg.Workspace, kb: kb, reader: bufio.NewReader(strings.NewReader(""))}
+	a.windowDetected = true
+	if err := a.wire(); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() { a.runOne(context.Background(), "do it") })
+	if !strings.Contains(out, "Done.") || strings.Contains(out, "a.go") || !strings.Contains(out, madeUpNote) {
+		t.Errorf("printed %q, want the answer without the list, and the note", out)
+	}
+}
+
+// With no size found for the model, the user is told once that long tasks are
+// not trimmed — a model switch drops the old size, and some servers report none.
+func TestUnknownWindowIsSaidOnce(t *testing.T) {
+	kb, _ := knowledge.Open("")
+	cfg := config.Default()
+	cfg.Workspace = t.TempDir()
+	cfg.Providers = map[string]config.LLM{"lab": {BaseURL: "http://127.0.0.1:1/v1", Model: "m", APIKey: "k"}}
+	cfg.Provider = "lab"
+	a := &app{cfg: cfg, workspace: cfg.Workspace, kb: kb, reader: bufio.NewReader(strings.NewReader(""))}
+	if err := a.wire(); err != nil {
+		t.Fatal(err)
+	}
+	if n := a.windowUnknownNote(); len(n) != 1 || !strings.Contains(n[0], "context size of m is unknown") {
+		t.Fatalf("note = %q", n)
+	}
+	if n := a.windowUnknownNote(); n != nil {
+		t.Errorf("said again: %q", n)
+	}
+	p := a.cfg.Providers["lab"]
+	p.Model, p.ContextWindow = "m2", 32000
+	a.cfg.Providers["lab"] = p
+	if n := a.windowUnknownNote(); n != nil {
+		t.Errorf("said with a size known: %q", n)
+	}
+}
+
+// -m is a model switch too: the saved model's size does not come with it.
+func TestModelFlagDropsTheSavedWindow(t *testing.T) {
+	cfg := config.Default()
+	cfg.LLM.Model, cfg.LLM.ContextWindow, cfg.LLM.ContextWindowManual = "big", 272000, true
+	if err := applyModelFlag(&cfg, "small"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLM.Model != "small" || cfg.LLM.ContextWindow != 0 || cfg.LLM.ContextWindowManual {
+		t.Errorf("local after -m = %+v", cfg.LLM)
+	}
+	cfg.Provider = "lab"
+	cfg.Providers = map[string]config.LLM{"lab": {BaseURL: "http://lab/v1", Model: "big", ContextWindow: 272000}}
+	if err := applyModelFlag(&cfg, "small"); err != nil {
+		t.Fatal(err)
+	}
+	if p := cfg.Providers["lab"]; p.Model != "small" || p.ContextWindow != 0 {
+		t.Errorf("provider after -m = %+v", p)
+	}
+}
+
+// Old archive entries carry the record in the form the model must not be shown;
+// the history tool rewords it.
+func TestHistoryToolRewordsOldRecords(t *testing.T) {
+	out := formatArchiveRecords([]archiveRecord{{Goal: "g", Entry: "done\n\n(actions this turn — files touched: a.go;)"}})
+	if strings.Contains(out[0], "(actions this turn") || !strings.Contains(out[0], "a.go") {
+		t.Errorf("history shows %q", out[0])
+	}
+}
+
+// Without the screen, the unknown-window note is printed, not only logged.
+func TestPlainRunPrintsTheUnknownWindowNote(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+	kb, _ := knowledge.Open("")
+	cfg := config.Default()
+	cfg.Workspace = t.TempDir()
+	cfg.Providers = map[string]config.LLM{"lab": {BaseURL: srv.URL, Model: "m", APIKey: "k"}}
+	cfg.Provider = "lab"
+	cfg.ReflectDisabled = true
+	a := &app{cfg: cfg, workspace: cfg.Workspace, kb: kb, reader: bufio.NewReader(strings.NewReader(""))}
+	a.windowDetected = true
+	if err := a.wire(); err != nil {
+		t.Fatal(err)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := os.Stderr
+	os.Stderr = w
+	captureStdout(t, func() { a.runOne(context.Background(), "go") })
+	os.Stderr = was
+	w.Close()
+	got, _ := io.ReadAll(r)
+	if !strings.Contains(string(got), "context size of m is unknown") {
+		t.Errorf("stderr = %q, want the note", got)
+	}
+}

@@ -32,6 +32,11 @@ func TestDropMadeUpRecord(t *testing.T) {
 		// The words in a sentence are not the record.
 		{"I list the (actions this turn took) below.", "I list the (actions this turn took) below.", false},
 		{"No list here.", "No list here.", false},
+		// The answer going on right after the list, on the next line.
+		{"Done.\n\n(actions this turn — files touched: a.go)\nHere is why it is safe.\n\nNext.", "Done.\n\nHere is why it is safe.\n\nNext.", true},
+		{"Done.\r\n\r\n(actions this turn — files touched: a.go)\r\n\r\nMore.", "Done.\n\nMore.", true},
+		// A list wrapped over several lines goes to its closing parenthesis.
+		{"Ok.\n\n(actions this turn — exact record:\nfiles touched: a.go;)\nAfter.", "Ok.\n\nAfter.", true},
 	}
 	for _, c := range cases {
 		got, cut := dropMadeUpRecord(c.in)
@@ -261,5 +266,99 @@ func TestRecordSurvivesASaveAndLoad(t *testing.T) {
 	a.SetHistory(back)
 	if h := a.History(); h[0].Record != "(actions this turn — files touched: a.go;)" || h[0].Content != "done" {
 		t.Errorf("after a save and load: %+v", h)
+	}
+}
+
+// A re-feed that bought a tool call ends the idle streak even when the run then
+// collapsed and was re-fed from the failure path.
+func TestACollapseAfterWorkDoesNotKeepTheIdleStreak(t *testing.T) {
+	reg := tool.NewRegistry(tool.NewCalc())
+	words := llm.Message{Role: "assistant", Content: "it is done"}
+	more := llm.Message{Role: "assistant", Content: "MORE: not yet"}
+	fake := &scriptedLLM{steps: []scriptStep{
+		call(calcCall()), call(words), call(more), // re-feed 1
+		call(words), call(more), // idle 1 → re-feed 2
+		call(words), call(more), // idle 2 → re-feed 3
+		call(calcCall()), fails(llm.ErrDegenerateForTest), fails(llm.ErrDegenerateForTest), // works, then collapses twice
+		call(more),              // the give-up judge: not met → re-fed from the failure path
+		call(words), call(more), // idle 1, not 3 → re-feed
+		call(words), call(llm.Message{Role: "assistant", Content: "DONE"}),
+	}}
+	a := New(fake, reg, nil, nil, "", 60)
+	a.SetGoalLoop(20, false)
+	tr, _ := a.Run(context.Background(), "do it")
+	if strings.Contains(tr.Final, "sent back") || !tr.GoalMet {
+		t.Errorf("final = %q (met %v, returns %d); the work before the collapse should have ended the streak", tr.Final, tr.GoalMet, tr.Returns)
+	}
+}
+
+// Kept out of the conversation as soon as it arrives: a made-up list in a reply
+// the run goes on from is not shown back to the model, nor on screen.
+func TestAMadeUpListNeverReachesTheNextTurn(t *testing.T) {
+	reg := tool.NewRegistry(tool.NewCalc())
+	withList := calcCall()
+	withList.Content = "Let me check.\n\n(actions this turn — commands run: git commit -m x)"
+	fake := &scriptLLM{replies: []llm.Message{withList, {Role: "assistant", Content: "it is 2"}}}
+	ft := &fieldTracer{}
+	a := New(fake, reg, nil, ft, "", 5)
+	tr, err := a.Run(context.Background(), "compute")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range fake.lastMsgs {
+		if strings.Contains(m.Content, "git commit") {
+			t.Errorf("the next turn was shown the list: %q", m.Content)
+		}
+	}
+	for _, e := range ft.ev["assistant"] {
+		if c, _ := e["content"].(string); strings.Contains(c, "git commit") {
+			t.Errorf("the screen was shown the list: %q", c)
+		}
+	}
+	if !tr.MadeUp {
+		t.Error("the cut was not flagged for the note under the answer")
+	}
+}
+
+func TestARecordShownInACodeBlockStays(t *testing.T) {
+	in := "The log line looks like:\n```\n(actions this turn — files touched: a.go)\n```\nThat's all."
+	if got, cut := dropMadeUpRecord(in); got != in || cut {
+		t.Errorf("dropMadeUpRecord cut inside a code block: %q", got)
+	}
+}
+
+func TestCompactionRefusesASummaryThatIsOnlyAList(t *testing.T) {
+	a := New(&scriptLLM{replies: []llm.Message{{Role: "assistant", Content: "(actions this turn — files touched: a.go)"}}}, tool.NewRegistry(tool.NewCalc()), nil, nil, "", 5)
+	a.history = []llm.Message{llm.User("keep this decision"), {Role: "assistant", Content: "noted"}}
+	if _, err := a.Compact(context.Background(), ""); err == nil {
+		t.Error("a summary that was only a list was accepted")
+	}
+	if len(a.history) != 2 || a.history[0].Content != "keep this decision" {
+		t.Errorf("history after a refused compaction = %+v", a.history)
+	}
+}
+
+// Two compactions: the summarizer is given each record of the first one's
+// summary without the record's form.
+func TestASecondCompactionSeesNoRecordForm(t *testing.T) {
+	fake := &scriptLLM{replies: []llm.Message{{Role: "assistant", Content: "second summary"}}}
+	a := New(fake, tool.NewRegistry(tool.NewCalc()), nil, nil, "", 5)
+	a.history = []llm.Message{
+		{Role: "user", Content: "[Summary of earlier conversation]\nfirst", Record: "(actions this turn — files touched: a.go;)\n(actions this turn — commands run: go test;)"},
+		{Role: "assistant", Content: "Got it — I have that context."},
+	}
+	if _, err := a.Compact(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	told := fake.lastMsgs[len(fake.lastMsgs)-1].Content
+	if strings.Contains(told, recordHead) || !strings.Contains(told, "go test") {
+		t.Errorf("the summarizer was given %q", told)
+	}
+}
+
+func TestTheJudgesGapCarriesNoRecordForm(t *testing.T) {
+	got := goalReturn("ship it", "tests not run\n\n(actions this turn — files touched: a.go)")
+	if strings.Contains(got, recordHead) || !strings.Contains(got, "tests not run") {
+		t.Errorf("re-feed = %q", got)
 	}
 }

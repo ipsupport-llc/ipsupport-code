@@ -151,7 +151,10 @@ func (h historySource) Search(query string) []string {
 func formatArchiveRecords(recs []archiveRecord) []string {
 	out := make([]string, len(recs))
 	for i, r := range recs {
-		out[i] = fmt.Sprintf("goal: %s\nanswer: %s", r.Goal, r.Entry)
+		// Entries archived before the record moved out of the answers carry it
+		// in the form the model must never be shown (agent.dropMadeUpRecord).
+		entry := strings.ReplaceAll(r.Entry, "(actions this turn", "(the program's record of this task")
+		out[i] = fmt.Sprintf("goal: %s\nanswer: %s", r.Goal, entry)
 	}
 	return out
 }

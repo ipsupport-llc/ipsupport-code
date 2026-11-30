@@ -407,7 +407,7 @@ func applyModelFlag(cfg *config.Config, spec string) error {
 		return nil
 	}
 	if cfg.Provider == "" || cfg.Provider == "local" {
-		cfg.LLM.Model = spec
+		cfg.LLM.SetModel(spec) // the saved model's size is not this one's
 		return nil
 	}
 	providers := make(map[string]config.LLM, len(cfg.Providers)+1) // a copy: the loaded map may be shared
@@ -415,7 +415,7 @@ func applyModelFlag(cfg *config.Config, spec string) error {
 		providers[k] = v
 	}
 	p := providers[cfg.Provider]
-	p.Model = spec
+	p.SetModel(spec)
 	providers[cfg.Provider] = p
 	cfg.Providers = providers
 	return nil
@@ -4915,7 +4915,9 @@ func (a *app) runOne(ctx context.Context, goal string) error {
 	if tr.MadeUp {
 		fmt.Println(madeUpNote)
 	}
-	a.windowUnknownNote() // logged as a warning on stderr (see unsaid)
+	for _, n := range a.windowUnknownNote() {
+		fmt.Fprintln(os.Stderr, "⚠ "+n)
+	}
 	if met {
 		fmt.Println("✓ " + goalDoneLine(worked, runs))
 	}
@@ -5549,7 +5551,7 @@ func (a *app) windowUnknownNote() []string {
 // madeUpNote is shown under an answer the model ended with its own list of
 // "actions" — cut, since only the program keeps that record (see
 // agent.dropMadeUpRecord).
-const madeUpNote = "(the model ended this answer with its own list of \"actions\" — removed: it was not the program's record of what ran)"
+const madeUpNote = "(the model wrote its own list of \"actions\" in this task — removed: it was not the program's record of what ran)"
 
 func (a *app) setModel(name string) []string {
 	// Another model has another context size: the old one's, found or set by

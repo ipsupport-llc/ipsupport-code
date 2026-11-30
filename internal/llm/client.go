@@ -389,6 +389,10 @@ func (e *silentError) Error() string { return e.msg }
 // silence as the watchdog's, whichever of the two noticed it first. Not any
 // timeout: a dial that timed out is an unreachable server, not a quiet one.
 func readTimedOut(err error) bool {
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return false
+	}
 	return errors.Is(err, os.ErrDeadlineExceeded)
 }
 
@@ -563,6 +567,15 @@ func (c *OpenAIClient) roundTrip(ctx context.Context, buf []byte, t *tuning, res
 			return msg, nil
 		}
 		lastErr = err
+		// Grown even when no retry follows: the next request — the next turn,
+		// with an even longer prompt — would be cut off the same way.
+		var quiet *silentError
+		grew := false
+		if errors.As(err, &quiet) && ctx.Err() == nil {
+			if n := c.slower.Load(); n < maxSlower && c.slower.CompareAndSwap(n, n+1) {
+				grew = true
+			}
+		}
 		if !retriable || ctx.Err() != nil || attempt == maxAttempts {
 			break
 		}
@@ -577,11 +590,8 @@ func (c *OpenAIClient) roundTrip(ctx context.Context, buf []byte, t *tuning, res
 		c.rollbackCompletionCount(reqCompl) // undo only this attempt's own bumped estimate
 		wait := backoff(attempt)
 		why := err.Error()
-		var quiet *silentError
-		if errors.As(err, &quiet) {
-			if n := c.slower.Load(); n < maxSlower && c.slower.CompareAndSwap(n, n+1) {
-				why += fmt.Sprintf(" — the next try waits up to %s", c.waitIdle())
-			}
+		if grew {
+			why += fmt.Sprintf(" — the next try waits up to %s", c.waitIdle())
 		}
 		if c.OnRetry != nil {
 			c.OnRetry(attempt, wait, why)
@@ -819,7 +829,10 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 	promptEstimate := len(buf) / 4
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		start := time.Now()
+		var heard atomic.Bool // anything after the headers, data or keep-alive
+		data := func() { heard.Store(true); tick() }
 		alive := func() {
+			heard.Store(true)
 			if time.Since(start) < prefillCap {
 				tick()
 			}
@@ -828,7 +841,7 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 		if responses {
 			parse = c.parseResponsesStream
 		}
-		m, err := parse(resp.Body, tick, alive, c.respCap(), reqCompl, promptEstimate)
+		m, err := parse(resp.Body, data, alive, c.respCap(), reqCompl, promptEstimate)
 		if err != nil {
 			var re *runawayError
 			var de *degenerateOutputError
@@ -836,6 +849,10 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 			switch {
 			case errors.As(err, &re), errors.As(err, &de), errors.As(err, &pe):
 				return m, err, false // model looping — a retry won't help
+			case (stalled() || readTimedOut(err)) && !heard.Load():
+				// Headers, then nothing: a gateway that answers at once and
+				// streams only when the model starts — still reading the prompt.
+				return Message{}, &silentError{fmt.Sprintf("llm timed out (no response for %s)", idle)}, true
 			case stalled() || readTimedOut(err):
 				// Not a silentError: a stream that started and then stopped is a
 				// server that went away mid-reply, which a longer wait won't fix.

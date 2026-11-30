@@ -11277,3 +11277,68 @@ func TestUnknownWindowIsSaidOnce(t *testing.T) {
 		t.Errorf("said with a size known: %q", n)
 	}
 }
+
+// -m is a model switch too: the saved model's size does not come with it.
+func TestModelFlagDropsTheSavedWindow(t *testing.T) {
+	cfg := config.Default()
+	cfg.LLM.Model, cfg.LLM.ContextWindow, cfg.LLM.ContextWindowManual = "big", 272000, true
+	if err := applyModelFlag(&cfg, "small"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLM.Model != "small" || cfg.LLM.ContextWindow != 0 || cfg.LLM.ContextWindowManual {
+		t.Errorf("local after -m = %+v", cfg.LLM)
+	}
+	cfg.Provider = "lab"
+	cfg.Providers = map[string]config.LLM{"lab": {BaseURL: "http://lab/v1", Model: "big", ContextWindow: 272000}}
+	if err := applyModelFlag(&cfg, "small"); err != nil {
+		t.Fatal(err)
+	}
+	if p := cfg.Providers["lab"]; p.Model != "small" || p.ContextWindow != 0 {
+		t.Errorf("provider after -m = %+v", p)
+	}
+}
+
+// Old archive entries carry the record in the form the model must not be shown;
+// the history tool rewords it.
+func TestHistoryToolRewordsOldRecords(t *testing.T) {
+	out := formatArchiveRecords([]archiveRecord{{Goal: "g", Entry: "done\n\n(actions this turn — files touched: a.go;)"}})
+	if strings.Contains(out[0], "(actions this turn") || !strings.Contains(out[0], "a.go") {
+		t.Errorf("history shows %q", out[0])
+	}
+}
+
+// Without the screen, the unknown-window note is printed, not only logged.
+func TestPlainRunPrintsTheUnknownWindowNote(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+	kb, _ := knowledge.Open("")
+	cfg := config.Default()
+	cfg.Workspace = t.TempDir()
+	cfg.Providers = map[string]config.LLM{"lab": {BaseURL: srv.URL, Model: "m", APIKey: "k"}}
+	cfg.Provider = "lab"
+	cfg.ReflectDisabled = true
+	a := &app{cfg: cfg, workspace: cfg.Workspace, kb: kb, reader: bufio.NewReader(strings.NewReader(""))}
+	a.windowDetected = true
+	if err := a.wire(); err != nil {
+		t.Fatal(err)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	was := os.Stderr
+	os.Stderr = w
+	captureStdout(t, func() { a.runOne(context.Background(), "go") })
+	os.Stderr = was
+	w.Close()
+	got, _ := io.ReadAll(r)
+	if !strings.Contains(string(got), "context size of m is unknown") {
+		t.Errorf("stderr = %q, want the note", got)
+	}
+}

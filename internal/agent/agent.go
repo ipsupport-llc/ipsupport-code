@@ -816,6 +816,9 @@ func (a *Agent) Compact(ctx context.Context, focus string) (int, error) {
 		return 0, fmt.Errorf("compaction produced no summary (finish_reason=%q) — the conversation was left as it was", reply.FinishReason)
 	}
 	recap, _ := dropMadeUpRecord(reply.Content) // a summarizer that echoed the record's form
+	if strings.TrimSpace(recap) == "" {
+		return 0, fmt.Errorf("compaction produced no summary, only a list of actions — the conversation was left as it was")
+	}
 	summary := "[Summary of earlier conversation]\n" + recap
 	a.historyMu.Lock()
 	n := len(a.history)
@@ -850,8 +853,13 @@ const recordHead = "(actions this turn"
 
 // recordBody is a record without the "(actions this turn" wrapper — the
 // " — files touched: …; commands run: …;" part — for text the model reads.
+// A compaction summary's record holds several, one per line.
 func recordBody(record string) string {
-	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(record), recordHead), ")")
+	lines := strings.Split(strings.TrimSpace(record), "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(l), recordHead), ")")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // dropMadeUpRecord cuts every "(actions this turn …)" paragraph out of a
@@ -873,11 +881,40 @@ func dropMadeUpRecord(s string) (string, bool) {
 			from = i + len(recordHead) // mid-sentence: the words, not the record
 			continue
 		}
-		rest := ""
-		if end := strings.Index(s[i:], "\n\n"); end >= 0 {
-			rest = s[i+end:]
+		if strings.Count(s[:i], "```")%2 == 1 {
+			from = i + len(recordHead) // inside a code block: shown, not claimed
+			continue
 		}
-		s = strings.TrimRight(strings.TrimRight(s[:i], " \t\n")+rest, " \t\n")
+		// The list runs to the end of its line — or of the line that closes
+		// its parenthesis, for one wrapped over several — and no further: what
+		// follows on the next line is the model's answer going on.
+		end := i
+		for {
+			nl := strings.IndexByte(s[end:], '\n')
+			line := s[end:]
+			if nl >= 0 {
+				line = s[end : end+nl]
+			}
+			t := strings.TrimRight(line, " \t\r")
+			if nl < 0 {
+				end = len(s)
+				break
+			}
+			end += nl + 1
+			if strings.HasSuffix(t, ")") || t == "" {
+				break
+			}
+		}
+		before := strings.TrimRight(s[:i], " \t\r\n")
+		after := strings.TrimLeft(s[end:], " \t\r\n")
+		switch {
+		case before == "":
+			s = after
+		case after == "":
+			s = before
+		default:
+			s = before + "\n\n" + after
+		}
 		found = true
 		from = 0
 	}
@@ -1529,6 +1566,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 						tr.Asked = missing
 					}
 					if !met && !asked && returns < a.maxReturns && llm.IsDegenerateOutput(err) {
+						if actedSinceReturn {
+							idleReturns = 0 // this re-feed bought work, whatever came after it
+						}
 						returns++
 						actedSinceReturn, idleNudged, degenerateNudged = false, false, false
 						told := goalReturn(a.target(goal, msgs), missing)
@@ -1579,6 +1619,11 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			"finish_reason", assistant.FinishReason,
 			"context_tokens", promptTokens)
 		assistant.Content = unwrapEnvelope(assistant.Content) // salvage envelope-as-content leaks
+		// Cut before it joins the conversation: kept in msgs, a made-up list
+		// would be shown back to the model on every later turn of this run.
+		var madeUp bool
+		assistant.Content, madeUp = dropMadeUpRecord(assistant.Content)
+		tr.MadeUp = tr.MadeUp || madeUp
 		msgs = append(msgs, assistant)
 
 		// A reply with no tool calls IS the final answer — emit only "final"
@@ -1621,8 +1666,6 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				continue
 			}
 			clean, suggest := splitSuggestion(assistant.Content)
-			clean, madeUp := dropMadeUpRecord(clean)
-			tr.MadeUp = madeUp
 			// Reported live: a single genuinely empty reply (no content, no tool
 			// calls) on the very first turn — before anything productive happened —
 			// used to finalize the WHOLE run immediately, goal or not, with no retry
@@ -1940,7 +1983,6 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 	tr.Stopped = true // ran out of steps before a clean answer
 	tr.Returns = returns
 	clean, suggest := splitSuggestion(lastAssistantContent(msgs))
-	clean, tr.MadeUp = dropMadeUpRecord(clean)
 	judgeResult := clean
 	if strings.TrimSpace(clean) == "" {
 		// Reported live: a task that burns its whole step budget on turns that
@@ -2297,6 +2339,7 @@ const goalReturnPush = goalReturnOpening + " — keep going. Do the remaining wo
 
 func goalReturn(goal, missing string) string {
 	s := goalReturnPush
+	missing, _ = dropMadeUpRecord(missing) // a judge echoing the record it was shown
 	if strings.TrimSpace(missing) != "" {
 		s += "\n\nStill missing: " + strings.TrimSpace(missing)
 	}

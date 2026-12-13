@@ -107,8 +107,9 @@ type LLM struct {
 	// ToolStyle picks the tools the model is offered: "" for ipsupport-code's
 	// own (file, run, git, … taking an action and params), "leaf" for five flat
 	// tools — Read, Write, Edit, Glob, Bash — with plain named parameters, the
-	// set some small coding models are trained on. Leaf has no git, web, done,
-	// skill, agent or history tool.
+	// set some small coding models are trained on. Leaf has no git, web, calc,
+	// help, done, skill, agent, history or MCP tool. Main agent only: a
+	// sub-agent keeps the default tools.
 	ToolStyle string `json:"tool_style,omitempty"`
 	// Extra is resolved per request (NOT persisted here): extra top-level body
 	// params merged into the chat request — used for per-model reasoning controls
@@ -166,6 +167,10 @@ func checkWireAPI(cfg Config) error {
 	}
 	return nil
 }
+
+// CheckConnections is checkWireAPI for a config changed in memory: an
+// -override typo in wire_api or tool_style is refused like one in the file.
+func CheckConnections(cfg Config) error { return checkWireAPI(cfg) }
 
 // clone copies l without sharing its slices.
 func (l LLM) clone() LLM {

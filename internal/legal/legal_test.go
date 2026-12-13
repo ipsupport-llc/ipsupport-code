@@ -38,3 +38,16 @@ func TestNoticesCoverEveryLinkedModule(t *testing.T) {
 		t.Error("the summary and the full texts are not separated")
 	}
 }
+
+// The Leaf tool set's prompt and definitions come from FrogNano under MIT:
+// its notice travels with the binary.
+func TestNoticesCarryTheLeafToolSet(t *testing.T) {
+	if !strings.Contains(Summary(), "github.com/microsoft/FrogNano") {
+		t.Error("the summary does not list the Leaf tool set")
+	}
+	full := Full()
+	i := strings.Index(full, "---- Leaf tool set")
+	if i < 0 || !strings.Contains(full[i:], "Copyright (c) Microsoft Corporation.") || !strings.Contains(full[i:], "Permission is hereby granted") {
+		t.Error("the Leaf tool set has no MIT notice")
+	}
+}

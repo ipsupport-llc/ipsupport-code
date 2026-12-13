@@ -112,21 +112,45 @@ func TestLeafPlanModeNamesTheLeafTool(t *testing.T) {
 	}
 }
 
-// A collapsed reply that was the answer itself gets asked for the answer again;
-// one in the middle of tool work goes back to the last tool result.
+// A collapsed reply that was writing the answer gets asked for the answer
+// again, also after tool work; one that looped in its thinking mid-work goes
+// back to the last tool result.
 func TestCollapseNudgeFitsTheTurn(t *testing.T) {
-	answer := []llm.Message{llm.System("s"), llm.User("give me the JSON")}
-	if got := collapseNudge(answer); got != degenerateAnswerNudge {
-		t.Errorf("after a user message: %q", got)
-	}
-	work := append(answer, toolCallReply("1", "calc", `{}`), llm.ToolResult("1", "calc", "2"))
-	if got := collapseNudge(work); got != degenerateNudge {
-		t.Errorf("after a tool result: %q", got)
+	for _, tc := range []struct {
+		cut   string
+		acted bool
+		want  string
+	}{
+		{"[{\"id\": 1}, ", false, degenerateAnswerNudge},
+		{"[{\"id\": 1}, ", true, degenerateAnswerNudge},
+		{"", true, degenerateNudge},
+		{"", false, degenerateAnswerNudge},
+	} {
+		if got := collapseNudge(tc.cut, tc.acted); got != tc.want {
+			t.Errorf("cut %q acted %v: %q", tc.cut, tc.acted, got[:30])
+		}
 	}
 	for _, n := range []string{degenerateNudge, degenerateAnswerNudge} {
 		if !IsHarnessMessage(n) {
 			t.Errorf("%q is not recognised as the harness's own", n[:30])
 		}
+	}
+}
+
+// Read a file, then collapse while writing the answer: the push-back asks for
+// the answer, not for one short sentence.
+func TestCollapseAfterToolWorkAsksForTheAnswer(t *testing.T) {
+	collapse := scriptStep{reply: llm.Message{Content: "Here is the JSON: [1, 2"}, err: llm.ErrDegenerateForTest}
+	fake := &partialLLM{steps: []scriptStep{
+		call(toolCallReply("1", "calc", `{"action":"calculate","params":{"expression":"1+1"}}`)),
+		collapse,
+		reply("[1, 2, 3]"),
+	}}
+	if _, err := New(fake, tool.NewRegistry(tool.NewCalc()), nil, nil, "", 10).Run(context.Background(), "list"); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.seen) < 3 || fake.seen[2][len(fake.seen[2])-1].Content != degenerateAnswerNudge {
+		t.Errorf("push-back after tool work = %q", fake.seen[2][len(fake.seen[2])-1].Content)
 	}
 }
 
@@ -184,5 +208,59 @@ func TestLeafErrorsCarryNoFatSchema(t *testing.T) {
 	}
 	if !strings.Contains(res[0].Content, "missing required") {
 		t.Errorf("result = %q, want the file tool's own error", res[0].Content)
+	}
+}
+
+// Every injected text that names the fat tools has a Leaf wording, and the
+// Leaf wording names none of them.
+func TestLeafWordsCoverTheInjectedTexts(t *testing.T) {
+	fat := []string{"file (", "file.", "(file,", "run.shell", "(run)", "git's", ", git", "web,"}
+	for name, s := range map[string]string{
+		"refusal":     refusalNudge,
+		"idle":        idleNudge,
+		"plan":        planDirective,
+		"read-only":   readOnlyDirective + readOnlyRunNote,
+		"read-only 2": readOnlyDirective + readOnlyNoRunNote,
+	} {
+		got := leafWords.Replace(s)
+		if got == s {
+			t.Errorf("%s: no Leaf wording", name)
+		}
+		for _, f := range fat {
+			if strings.Contains(got, f) {
+				t.Errorf("%s: Leaf wording still says %q: %s", name, f, got)
+			}
+		}
+	}
+	reg, _ := leafRegistry(t)
+	a := New(&scriptedLLM{}, reg, nil, nil, "", 5)
+	a.SetPlanMode(true)
+	if n := a.turnNote(nil); strings.Contains(n, "file.read") || !strings.Contains(n, "(Read, Glob)") {
+		t.Errorf("leaf plan note = %q", n)
+	}
+	// A plan note written in Leaf words still reads as plan mode being on.
+	if !planNotedIn([]llm.Message{llm.User(Note(leafWords.Replace(planDirective)))}) {
+		t.Error("the Leaf plan note is not seen as plan mode on")
+	}
+}
+
+// The refusal push-back names the Leaf tools when those are the ones offered.
+func TestLeafRefusalNudgeNamesLeafTools(t *testing.T) {
+	reg, _ := leafRegistry(t)
+	fake := &scriptedLLM{steps: []scriptStep{
+		reply("I'm unable to modify files directly."),
+		reply("ok, nothing to change"),
+	}}
+	ft := &fieldTracer{}
+	if _, err := New(fake, reg, nil, ft, "", 10).Run(context.Background(), "fix the typo in README"); err != nil {
+		t.Fatal(err)
+	}
+	nudges := ft.ev["nudge"]
+	if len(nudges) == 0 {
+		t.Fatal("no refusal nudge")
+	}
+	told, _ := nudges[0]["told"].(string)
+	if !strings.Contains(told, "Read, Write, Edit, Glob, Bash") || strings.Contains(told, "file (read") {
+		t.Errorf("refusal nudge = %q", told)
 	}
 }

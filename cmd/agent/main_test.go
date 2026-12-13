@@ -11384,6 +11384,10 @@ func TestLeafToolStyleWiresPromptAndCatalog(t *testing.T) {
 		t.Errorf("catalog = %v", names)
 	}
 
+	if _, _, err := build(t.TempDir(), "", []string{"llm.tool_style=leef"}, false, bufio.NewReader(strings.NewReader("")), ""); err == nil || !strings.Contains(err.Error(), "tool_style") {
+		t.Errorf("an -override typo in tool_style: err = %v", err)
+	}
+
 	plain, cleanup2, err := build(t.TempDir(), "", []string{"sandbox=off"}, false, bufio.NewReader(strings.NewReader("")), "")
 	if err != nil {
 		t.Fatal(err)
@@ -11462,5 +11466,75 @@ func TestRunOnePrintsTheCutAnswer(t *testing.T) {
 	}
 	if !strings.HasPrefix(out, "[partial answer] "+sentence) {
 		t.Errorf("stdout = %q, want the cut answer", out)
+	}
+}
+
+// A Leaf run end to end over the real client: the calls arrive as JSON, with
+// numbers as floats, and each one runs.
+func TestLeafRunOverTheClient(t *testing.T) {
+	var bodies []string
+	var mu sync.Mutex
+	responses := []string{
+		tuiToolCall("Write", `{"file_path":"notes.txt","content":"one\ntwo\nthree\n"}`),
+		tuiToolCall("Read", `{"file_path":"notes.txt","offset":2,"limit":1}`),
+		tuiToolCall("Bash", `{"command":"cat notes.txt","description":"show it","timeout":30}`),
+		tuiContent("all written"),
+	}
+	i := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		bodies = append(bodies, string(b))
+		resp := tuiContent("done")
+		if i < len(responses) {
+			resp = responses[i]
+			i++
+		}
+		io.WriteString(w, resp)
+	}))
+	t.Cleanup(srv.Close)
+	a := tuiTestApp(t, srv.URL)
+	a.cfg.LLM.ToolStyle = "leaf"
+	a.cfg.ReflectDisabled = true
+	if err := a.wire(); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		if err := a.runOne(context.Background(), "write notes"); err != nil {
+			t.Error(err)
+		}
+	})
+	if !strings.Contains(out, "all written") {
+		t.Errorf("stdout = %q", out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(a.cfg.Workspace, "notes.txt")); string(b) != "one\ntwo\nthree\n" {
+		t.Errorf("notes.txt = %q", b)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) < 4 {
+		t.Fatalf("requests = %d", len(bodies))
+	}
+	// What each call returned, as the model saw it in the next request.
+	var req struct {
+		Messages []struct {
+			Role, Content, Name string
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(bodies[3]), &req); err != nil {
+		t.Fatal(err)
+	}
+	var results []string
+	for _, m := range req.Messages {
+		if m.Role == "tool" {
+			results = append(results, m.Content)
+		}
+	}
+	if len(results) != 3 || !strings.Contains(results[1], "two") || strings.Contains(results[1], "three") || !strings.Contains(results[2], "one\ntwo\nthree") {
+		t.Errorf("tool results = %q", results)
+	}
+	if !strings.Contains(bodies[0], `"name":"Read"`) || strings.Contains(bodies[0], `"name":"file"`) {
+		t.Error("the request did not carry the Leaf catalog")
 	}
 }

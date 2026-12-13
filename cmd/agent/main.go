@@ -862,6 +862,11 @@ func build(workspace, sessionName string, overrides []string, readOnly bool, rea
 			return nil, nil, fmt.Errorf("-override %s: %w", key, err)
 		}
 	}
+	if len(overrides) > 0 {
+		if err := config.CheckConnections(cfg); err != nil {
+			return nil, nil, fmt.Errorf("-override: %w", err)
+		}
+	}
 	if modelSpec != "" {
 		before := cfg
 		if err := applyModelFlag(&cfg, modelSpec); err != nil {
@@ -4530,13 +4535,14 @@ func (a *app) systemPrompt() string {
 		base = strings.ReplaceAll(base, "ipsupport-code", a.cfg.Name)
 	}
 	a.promptSrc = psrc
-	tools := "file, run's cwd, git"
+	tools, shellNote := "file, run's cwd, git", tool.Shell(a.cfg.Run.Shell).PromptNote()
 	if leaf {
-		tools = "Read, Write, Edit, Glob, Bash"
+		// On Windows Bash runs cmd or PowerShell, and the note says which.
+		tools, shellNote = "Read, Write, Edit, Glob, Bash", strings.ReplaceAll(shellNote, "the run tool", "the Bash tool")
 	}
 	out := base + "\n\n" + agent.NotePreamble + fmt.Sprintf(
 		"\n\nToday is %s. Environment: you are running on %s; your working directory is %s. Relative paths resolve there — and by default this is a HARD JAIL: no tool (%s) can reach a path outside it, an absolute path elsewhere is rejected, not silently redirected. If a task genuinely needs a different directory, say so — don't keep retrying different absolute paths or cwd values, they'll all fail the same way. Use commands that exist on this OS — on darwin prefer vm_stat/top/sw_vers over Linux-only tools like free.",
-		time.Now().Format("2006-01-02"), runtime.GOOS, a.effectiveDir(), tools) + tool.Shell(a.cfg.Run.Shell).PromptNote()
+		time.Now().Format("2006-01-02"), runtime.GOOS, a.effectiveDir(), tools) + shellNote
 	if text != "" {
 		out += "\n\n## Project instructions (from " + src + ") — follow these:\n" + text
 	}

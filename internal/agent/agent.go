@@ -328,14 +328,14 @@ func (a *Agent) turnNote(hist []llm.Message) string {
 	switch {
 	case a.readOnly:
 		if a.readOnlyRun {
-			parts = append(parts, readOnlyDirective+readOnlyRunNote)
+			parts = append(parts, a.words(readOnlyDirective+readOnlyRunNote))
 		} else {
-			parts = append(parts, readOnlyDirective+readOnlyNoRunNote)
+			parts = append(parts, a.words(readOnlyDirective+readOnlyNoRunNote))
 		}
 	case a.planMode.Load():
 		// Every task while it is on, not once: the directive must survive the
 		// history trimming its first mention away.
-		parts = append(parts, planDirective)
+		parts = append(parts, a.words(planDirective))
 	case planNotedIn(hist):
 		// Read off the history rather than remembered in a field: a restored
 		// session, or an agent rebuilt by wire(), starts with the ON directive
@@ -360,7 +360,7 @@ func planNotedIn(hist []llm.Message) bool {
 		if strings.Contains(hist[i].Content, planOffNote) {
 			return false
 		}
-		if strings.Contains(hist[i].Content, planDirective) {
+		if strings.Contains(hist[i].Content, planDirective) || strings.Contains(hist[i].Content, leafWords.Replace(planDirective)) {
 			return true
 		}
 	}
@@ -499,7 +499,7 @@ func (a *Agent) switchMode(msgs *[]llm.Message, step int) {
 	if was := a.planMode.Swap(plan); was != plan {
 		note := planOffNote
 		if plan {
-			note = planDirective
+			note = a.words(planDirective)
 		}
 		*msgs = append(*msgs, llm.User(Note(note)))
 	}
@@ -1397,6 +1397,27 @@ func SubAgentSystemPrompt() string {
 - Be thorough and complete: this is one shot. End with a single, self-contained final answer — your findings, the result, or exactly what you changed — written for the main assistant to use directly. Don't ask questions back.`)
 }
 
+// leafWords rewrites the tool names in the texts the harness injects into
+// the ones a Leaf catalog offers: told to use "file, run, git", a model that
+// has only Read, Write, Edit, Glob and Bash calls tools that aren't there.
+var leafWords = strings.NewReplacer(
+	"tools in THIS session — file (read/write/edit/append), run, git — that act", "tools in THIS session — Read, Write, Edit, Glob, Bash — that act",
+	"with your tools (file, run, git)", "with your tools (Read, Write, Edit, Glob, Bash)",
+	"read-only tools (file.read, file.list, web, calc)", "read-only tools (Read, Glob)",
+	"read-only tools (file.read, file.list, file.search, git's read actions, calc)", "read-only tools (Read, Glob)",
+	" run.shell works:", " Bash works:",
+	" Commands (run) and git are blocked too:", " Commands (Bash) are blocked too:",
+)
+
+// words is s as this agent's model should read it: with the Leaf tool set on,
+// its tool names are the Leaf ones (see leafWords).
+func (a *Agent) words(s string) string {
+	if a.reg.Leaf() {
+		return leafWords.Replace(s)
+	}
+	return s
+}
+
 // planDirective rides in each plan-mode task's agent-note (see turnNote). Kept
 // short — it ships in every plan-mode request to a small local model.
 const planDirective = `PLAN MODE is ON. Do NOT change anything. You may investigate with read-only tools (file.read, file.list, web, calc), then present a concise, numbered plan of what you WOULD do, and stop with no tool call. Any tool that writes files, runs commands, or changes git is blocked right now.`
@@ -1527,7 +1548,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 		// turn collapses too.
 		if err != nil && ctx.Err() == nil && !degenerateNudged && llm.IsDegenerateOutput(err) {
 			slog.Debug("degenerate turn", a.debugArgs("step", step+1, "err", err)...)
-			told := collapseNudge(msgs)
+			told := collapseNudge(assistant.Content, acted)
 			msgs = append(msgs, llm.User(told))
 			a.emit("nudge", map[string]any{"why": "collapsed", "told": told})
 			degenerateNudged = true
@@ -1692,8 +1713,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			// contents or claiming it "can't access your files" — and doing nothing
 			// via tools this run. Push back once, hard, before accepting it.
 			if !a.planMode.Load() && !refusalNudged && !acted && looksLikeRefusal(clean) {
-				msgs = append(msgs, llm.User(refusalNudge))
-				a.emit("nudge", map[string]any{"why": "refusal", "told": refusalNudge})
+				told := a.words(refusalNudge)
+				msgs = append(msgs, llm.User(told))
+				a.emit("nudge", map[string]any{"why": "refusal", "told": told})
 				refusalNudged = true
 				continue
 			}
@@ -1746,8 +1768,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				// the work it was doing. The judge reads that reply instead.
 				if a.nudgeIdle && !idleNudged && returns > 0 && !actedSinceReturn && acted {
 					idleNudged = true
-					msgs = append(msgs, llm.User(idleNudge))
-					a.emit("nudge", map[string]any{"idle": true, "told": idleNudge})
+					told := a.words(idleNudge)
+					msgs = append(msgs, llm.User(told))
+					a.emit("nudge", map[string]any{"idle": true, "told": told})
 					continue
 				}
 				// Everything else goes to the judge — including a model that
@@ -2284,11 +2307,14 @@ const degenerateNudge = `Your last reply collapsed into repeating the same text 
 // not to restate it and to finish in one sentence.
 const degenerateAnswerNudge = `Your reply was cut off because it looked like it was repeating itself. Write the complete answer again from the start.`
 
-// collapseNudge picks the push-back for a collapsed reply: back to the last
-// tool result when the reply was a step of tool work, or the answer again
-// when the reply was the answer itself.
-func collapseNudge(msgs []llm.Message) string {
-	if len(msgs) > 0 && msgs[len(msgs)-1].Role == "tool" {
+// collapseNudge picks the push-back for a collapsed reply from what it was
+// writing when it was cut (cut, the answer text so far) and whether the run
+// has called a tool. Answer text means the reply was the answer itself — after
+// reading a few files, too — so it is asked for again. Otherwise the loop was
+// in the model's thinking: back to the last tool result if there is one, or
+// the answer again if the run never used a tool.
+func collapseNudge(cut string, acted bool) string {
+	if strings.TrimSpace(cut) == "" && acted {
 		return degenerateNudge
 	}
 	return degenerateAnswerNudge

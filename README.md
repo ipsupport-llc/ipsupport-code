@@ -180,8 +180,9 @@ an action and its params. `"leaf"` offers five flat tools instead — `Read`,
 prompt of its own: the set some small coding models are trained on (the Leaf
 harness of [FrogNano](https://github.com/microsoft/FrogNano)), and a shape most
 other models know. Each call still goes through the same permission policy,
-approvals and sandbox. There is no `git`, `web`, `done`, `skill`, `agent` or
-`history` tool with it.
+approvals and sandbox. There is no `git`, `web`, `calc`, `help`, `done`,
+`skill`, `agent`, `history` or MCP tool with it. It applies to the main agent's
+own connection; a sub-agent keeps the default tools.
 
 ```sh
 ./ipsupport-code config set llm.tool_style leaf                 # the local connection

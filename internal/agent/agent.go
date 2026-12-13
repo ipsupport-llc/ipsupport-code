@@ -340,7 +340,7 @@ func (a *Agent) turnNote(hist []llm.Message) string {
 		// Read off the history rather than remembered in a field: a restored
 		// session, or an agent rebuilt by wire(), starts with the ON directive
 		// already in its history and no memory of having sent it.
-		parts = append(parts, planOffNote)
+		parts = append(parts, a.words(planOffNote))
 	}
 	if a.maxReturns > 0 && !a.planMode.Load() { // the judge decides, as in Run
 		parts = append(parts, goalCheckNote)
@@ -357,7 +357,7 @@ func planNotedIn(hist []llm.Message) bool {
 		if hist[i].Role != "user" {
 			continue
 		}
-		if strings.Contains(hist[i].Content, planOffNote) {
+		if strings.Contains(hist[i].Content, planOffNote) || strings.Contains(hist[i].Content, leafWords.Replace(planOffNote)) {
 			return false
 		}
 		if strings.Contains(hist[i].Content, planDirective) || strings.Contains(hist[i].Content, leafWords.Replace(planDirective)) {
@@ -497,7 +497,7 @@ func (a *Agent) switchMode(msgs *[]llm.Message, step int) {
 		return
 	}
 	if was := a.planMode.Swap(plan); was != plan {
-		note := planOffNote
+		note := a.words(planOffNote)
 		if plan {
 			note = a.words(planDirective)
 		}
@@ -1407,6 +1407,7 @@ var leafWords = strings.NewReplacer(
 	"read-only tools (file.read, file.list, file.search, git's read actions, calc)", "read-only tools (Read, Glob)",
 	" run.shell works:", " Bash works:",
 	" Commands (run) and git are blocked too:", " Commands (Bash) are blocked too:",
+	"you may change files, run commands and use git again", "you may change files and run commands again",
 )
 
 // words is s as this agent's model should read it: with the Leaf tool set on,
@@ -2224,6 +2225,7 @@ var harnessPrefixes = []string{
 	idleNudge[:40],
 	degenerateNudge[:40], // one collapsed generation's push-back (found missing by review)
 	degenerateAnswerNudge[:40],
+	degenerateStartNudge[:40],
 	// Delivered background-job results. The doc comment above always claimed
 	// these were covered and the list never included them, so a finished
 	// sub-agent's entire answer reached the learning pass labelled as the
@@ -2307,17 +2309,25 @@ const degenerateNudge = `Your last reply collapsed into repeating the same text 
 // not to restate it and to finish in one sentence.
 const degenerateAnswerNudge = `Your reply was cut off because it looked like it was repeating itself. Write the complete answer again from the start.`
 
+// degenerateStartNudge is for a reply that looped in the model's thinking
+// before the run did anything: there is no answer to write again and no tool
+// result to go back to (found by review).
+const degenerateStartNudge = `Your reply was cut off because your thinking started repeating itself. Start again from the task: take the first step it needs — with a tool call if it needs one — or answer it if it needs none.`
+
 // collapseNudge picks the push-back for a collapsed reply from what it was
 // writing when it was cut (cut, the answer text so far) and whether the run
 // has called a tool. Answer text means the reply was the answer itself — after
 // reading a few files, too — so it is asked for again. Otherwise the loop was
 // in the model's thinking: back to the last tool result if there is one, or
-// the answer again if the run never used a tool.
+// back to the task if the run hasn't done anything yet.
 func collapseNudge(cut string, acted bool) string {
-	if strings.TrimSpace(cut) == "" && acted {
+	switch {
+	case strings.TrimSpace(cut) != "":
+		return degenerateAnswerNudge
+	case acted:
 		return degenerateNudge
 	}
-	return degenerateAnswerNudge
+	return degenerateStartNudge
 }
 
 // stuckNudgeRepeat is injected when the model sent the exact same tool
@@ -3139,8 +3149,8 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 		label = c.Name
 	}
 	if rc.refuse != "" {
-		a.emit("tool_call", map[string]any{"tool": c.Name, "action": "", "params": params})
-		a.emit("observation", map[string]any{"tool": c.Name, "action": "", "is_error": true, "content": rc.refuse})
+		a.emit("tool_call", map[string]any{"tool": name, "action": action, "params": params})
+		a.emit("observation", map[string]any{"tool": name, "action": action, "is_error": true, "content": rc.refuse})
 		return llm.ToolResult(c.ID, c.Name, rc.refuse), true
 	}
 
@@ -3187,6 +3197,9 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 	// An empty-action error already carries a concrete example; piling the full
 	// schema and learned hints on top just buries it for a weak model — keep it to
 	// the one clean line.
+	// Keyed by the name the model used: for a Leaf call ("Write") there is no
+	// such registered tool, so no schema, example or learned hint is added —
+	// all are written in the fat tools' terms, which a Leaf model never saw.
 	if res.IsError && !strings.Contains(res.Content, "no action given") {
 		var extra []string
 		// On a misuse error, put the tool's schema right at the error — a weak

@@ -738,6 +738,9 @@ func checkPhraseRepeat(all string) error {
 	// copy as the period and require the last two periods to be identical. A
 	// list of records never passes, since each whole period holds its own id;
 	// a real loop is caught one period later than a bare match would catch it.
+	// The price: a loop that changes something every period (a counter,
+	// "attempt 12", "attempt 13") is no longer caught here, only by the
+	// per-turn generation cap (see respCap).
 	n := len(all)
 	haystack := all[winStart : n-phraseRepeatMatchLen]
 	i := strings.LastIndex(haystack, tail)
@@ -1198,7 +1201,7 @@ func (s *streamText) addReasoning(d string) error {
 // cut is the answer text written before a repetition check stopped the
 // stream: returned with the error, so a caller with nothing else to show can
 // still hand over what the model had written.
-func (s *streamText) cut() Message { return Message{Content: s.content.String()} }
+func (s *streamText) cut() Message { return Message{Content: stripChannelTokens(s.content.String())} }
 
 // live mirrors d into the live view and its own channel's buffer, runs the
 // repetition checks against that channel alone, and counts the progress.

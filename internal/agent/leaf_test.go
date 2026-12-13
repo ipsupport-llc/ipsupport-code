@@ -82,6 +82,10 @@ func TestLeafCallsRun(t *testing.T) {
 	if len(calls) == 0 || calls[0]["tool"] != "file" || calls[0]["action"] != "write" {
 		t.Errorf("first tool_call event = %v, want file.write", calls)
 	}
+	// A refused Write is recorded under the same name as one that ran.
+	if len(calls) != 4 || calls[3]["tool"] != "file" || calls[3]["action"] != "write" {
+		t.Errorf("tool_call events = %v, want the refused Write as file.write", calls)
+	}
 	if res[3].Content != "Write: missing required parameter(s): content" {
 		t.Errorf("missing-content result = %q", res[3].Content)
 	}
@@ -124,13 +128,13 @@ func TestCollapseNudgeFitsTheTurn(t *testing.T) {
 		{"[{\"id\": 1}, ", false, degenerateAnswerNudge},
 		{"[{\"id\": 1}, ", true, degenerateAnswerNudge},
 		{"", true, degenerateNudge},
-		{"", false, degenerateAnswerNudge},
+		{"", false, degenerateStartNudge},
 	} {
 		if got := collapseNudge(tc.cut, tc.acted); got != tc.want {
 			t.Errorf("cut %q acted %v: %q", tc.cut, tc.acted, got[:30])
 		}
 	}
-	for _, n := range []string{degenerateNudge, degenerateAnswerNudge} {
+	for _, n := range []string{degenerateNudge, degenerateAnswerNudge, degenerateStartNudge} {
 		if !IsHarnessMessage(n) {
 			t.Errorf("%q is not recognised as the harness's own", n[:30])
 		}
@@ -214,13 +218,14 @@ func TestLeafErrorsCarryNoFatSchema(t *testing.T) {
 // Every injected text that names the fat tools has a Leaf wording, and the
 // Leaf wording names none of them.
 func TestLeafWordsCoverTheInjectedTexts(t *testing.T) {
-	fat := []string{"file (", "file.", "(file,", "run.shell", "(run)", "git's", ", git", "web,"}
+	fat := []string{"file (", "file.", "(file,", "run.shell", "(run)", "git's", ", git", "web,", "use git"}
 	for name, s := range map[string]string{
 		"refusal":     refusalNudge,
 		"idle":        idleNudge,
 		"plan":        planDirective,
 		"read-only":   readOnlyDirective + readOnlyRunNote,
 		"read-only 2": readOnlyDirective + readOnlyNoRunNote,
+		"plan off":    planOffNote,
 	} {
 		got := leafWords.Replace(s)
 		if got == s {
@@ -241,6 +246,14 @@ func TestLeafWordsCoverTheInjectedTexts(t *testing.T) {
 	// A plan note written in Leaf words still reads as plan mode being on.
 	if !planNotedIn([]llm.Message{llm.User(Note(leafWords.Replace(planDirective)))}) {
 		t.Error("the Leaf plan note is not seen as plan mode on")
+	}
+	if planNotedIn([]llm.Message{llm.User(Note(leafWords.Replace(planDirective))), llm.User(Note(leafWords.Replace(planOffNote)))}) {
+		t.Error("the Leaf plan-off note is not seen as plan mode off")
+	}
+	// Plan mode turned off: the next task's note says so in Leaf words.
+	a.SetPlanMode(false)
+	if n := a.turnNote([]llm.Message{llm.User(Note(leafWords.Replace(planDirective)))}); !strings.Contains(n, "PLAN MODE is now OFF") || strings.Contains(n, "git") {
+		t.Errorf("leaf plan-off note = %q", n)
 	}
 }
 

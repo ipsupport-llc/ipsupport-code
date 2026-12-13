@@ -1544,3 +1544,13 @@ func TestChatReturnsTheCutText(t *testing.T) {
 		t.Errorf("content = %q, want the text before the cut", msg.Content)
 	}
 }
+
+// The cut text is cleaned like a whole reply: leaked channel tokens don't
+// reach the terminal through a printed partial answer.
+func TestCutTextDropsChannelTokens(t *testing.T) {
+	s := &streamText{}
+	s.content.WriteString("<|channel|>final<|message|>[1, 2")
+	if got := s.cut().Content; got != stripChannelTokens("<|channel|>final<|message|>[1, 2") || strings.Contains(got, "<|") {
+		t.Errorf("cut = %q", got)
+	}
+}

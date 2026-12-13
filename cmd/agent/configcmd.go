@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/ipsupport-llc/ipsupport-code/internal/config"
@@ -103,7 +104,7 @@ func runConfig(workspace string, args []string) {
 		if err != nil {
 			fatal(err)
 		}
-		for _, line := range config.Flatten(cfg) {
+		for _, line := range withLoopDetection(config.Flatten(cfg), cfg) {
 			// Keys stay out of the terminal and its scrollback: listed as set.
 			if k, v, ok := strings.Cut(line, "\t"); ok && strings.HasSuffix(k, "api_key") && v != `""` {
 				line = k + "\t" + `"● set"`
@@ -116,6 +117,29 @@ func runConfig(workspace string, args []string) {
 		configUsage()
 		os.Exit(2)
 	}
+}
+
+// withLoopDetection adds disable_loop_detection for each connection that
+// leaves it unset. It defaults to false and is left out of the file then, so
+// list never showed it — and it is the switch to reach for when the
+// repetition check stops a model writing long, regular output.
+func withLoopDetection(lines []string, cfg config.Config) []string {
+	have := map[string]bool{}
+	for _, l := range lines {
+		k, _, _ := strings.Cut(l, "\t")
+		have[k] = true
+	}
+	prefixes := []string{"llm"}
+	for name := range cfg.Providers {
+		prefixes = append(prefixes, "providers."+name)
+	}
+	for _, p := range prefixes {
+		if k := p + ".disable_loop_detection"; !have[k] {
+			lines = append(lines, k+"\tfalse")
+		}
+	}
+	sort.Strings(lines)
+	return lines
 }
 
 // shadowWarning returns a note (or "" for none) for when the key just changed

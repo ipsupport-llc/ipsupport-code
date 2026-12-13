@@ -61,6 +61,10 @@ type Transcript struct {
 	// MadeUp is set when the final answer ended with an "(actions this turn …)"
 	// list the model wrote itself, which was cut from it (see dropMadeUpRecord).
 	MadeUp bool
+	// Partial is what the model had written when its reply was cut off for
+	// repeating itself, on a run that ends with an error before anything ran:
+	// a one-shot caller prints it rather than lose a mostly-written answer.
+	Partial string
 }
 
 // Agent holds the wiring for a run. The knowledge base and tracer may be nil.
@@ -1274,11 +1278,12 @@ func actionsDigest(msgs []llm.Message, reg *tool.Registry) string {
 			continue
 		}
 		for j, tc := range m.ToolCalls {
-			action, params, _ := parseArgs(tc.Arguments)
-			if reg != nil {
-				action, params = reg.Normalize(tc.Name, action, params)
+			rc := resolveCall(reg, tc)
+			if rc.refuse != "" {
+				continue // not run: a required parameter was missing
 			}
-			switch tc.Name {
+			action, params := rc.action, rc.params
+			switch rc.tool {
 			case "file":
 				if action == "read" || action == "list" || action == "find" || action == "search" {
 					continue // read-only — not something the next task needs to be told "already happened"
@@ -1522,8 +1527,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 		// turn collapses too.
 		if err != nil && ctx.Err() == nil && !degenerateNudged && llm.IsDegenerateOutput(err) {
 			slog.Debug("degenerate turn", a.debugArgs("step", step+1, "err", err)...)
-			msgs = append(msgs, llm.User(degenerateNudge))
-			a.emit("nudge", map[string]any{"why": "collapsed", "told": degenerateNudge})
+			told := collapseNudge(msgs)
+			msgs = append(msgs, llm.User(told))
+			a.emit("nudge", map[string]any{"why": "collapsed", "told": told})
 			degenerateNudged = true
 			continue
 		}
@@ -1586,6 +1592,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				return tr, nil
 			}
 			tr.PromptTokens = promptTokens
+			if llm.IsDegenerateOutput(err) {
+				tr.Partial = assistant.Content
+			}
 			return tr, fmt.Errorf("llm chat (step %d): %w", step+1, err)
 		}
 		// The turn after a collapse came back whole: the push-back worked, and a
@@ -2191,6 +2200,7 @@ var harnessPrefixes = []string{
 	refusalNudge[:40],
 	idleNudge[:40],
 	degenerateNudge[:40], // one collapsed generation's push-back (found missing by review)
+	degenerateAnswerNudge[:40],
 	// Delivered background-job results. The doc comment above always claimed
 	// these were covered and the list never included them, so a finished
 	// sub-agent's entire answer reached the learning pass labelled as the
@@ -2267,6 +2277,22 @@ const goalReturnOpening = "The GOAL is NOT complete yet"
 // the transport aborted it. Deliberately concrete about what happened: a model
 // told only "try again" tends to resume the same sentence it was stuck on.
 const degenerateNudge = `Your last reply collapsed into repeating the same text over and over, and was cut off. Do not continue or restate it. Look at the LAST tool result you received, decide the single next concrete step from there, and take it with one tool call — or, if the work is finished, say so in one short sentence.`
+
+// degenerateAnswerNudge is degenerateNudge for a reply that WAS the work: an
+// answer written straight to the user's message, with no tool result to go
+// back to. Reported live: asked for a long JSON answer, the model was told
+// not to restate it and to finish in one sentence.
+const degenerateAnswerNudge = `Your reply was cut off because it looked like it was repeating itself. Write the complete answer again from the start.`
+
+// collapseNudge picks the push-back for a collapsed reply: back to the last
+// tool result when the reply was a step of tool work, or the answer again
+// when the reply was the answer itself.
+func collapseNudge(msgs []llm.Message) string {
+	if len(msgs) > 0 && msgs[len(msgs)-1].Role == "tool" {
+		return degenerateNudge
+	}
+	return degenerateAnswerNudge
+}
 
 // stuckNudgeRepeat is injected when the model sent the exact same tool
 // call(s) as last turn — a literal repeat, whether it keeps failing or
@@ -3068,8 +3094,7 @@ func (a *Agent) anyMutating(calls []llm.ToolCall) bool {
 		if c.Name == "agent" {
 			return true
 		}
-		action, _, _ := parseArgs(c.Arguments)
-		if a.reg.Mutates(c.Name, action) {
+		if rc := resolveCall(a.reg, c); a.reg.Mutates(rc.tool, rc.action) {
 			return true
 		}
 	}
@@ -3077,10 +3102,21 @@ func (a *Agent) anyMutating(calls []llm.ToolCall) bool {
 }
 
 func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool) {
-	action, params, argWarn := parseArgs(c.Arguments)
 	// Judged as it will run: a missing or garbled action is recovered here, not
 	// only inside Dispatch after every check below has passed it by.
-	action, params = a.reg.Normalize(c.Name, action, params)
+	rc := resolveCall(a.reg, c)
+	name, action, params, argWarn := rc.tool, rc.action, rc.params, rc.warn
+	// What the model called it, for the messages it reads: with the Leaf tool
+	// set that is "Write", not file.write, which it was never offered.
+	label := name + "." + action
+	if a.reg.Leaf() {
+		label = c.Name
+	}
+	if rc.refuse != "" {
+		a.emit("tool_call", map[string]any{"tool": c.Name, "action": "", "params": params})
+		a.emit("observation", map[string]any{"tool": c.Name, "action": "", "is_error": true, "content": rc.refuse})
+		return llm.ToolResult(c.ID, c.Name, rc.refuse), true
+	}
 
 	// Risk scoring, if anything is listening. Called with the parsed call and
 	// nothing else: the observer decides what to score and what to compare it
@@ -3098,29 +3134,29 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 		// attach what it scored — the approval prompt fires further down this same
 		// call, on this same goroutine, and that is where a human answers for it.
 		// See internal/risk's context carrier for why a field would be wrong.
-		ctx, riskNote = f(ctx, c.Name, action, params)
+		ctx, riskNote = f(ctx, name, action, params)
 	}
-	a.emit("tool_call", map[string]any{"tool": c.Name, "action": action, "params": params, "risk": riskNote})
+	a.emit("tool_call", map[string]any{"tool": name, "action": action, "params": params, "risk": riskNote})
 
 	// Plan mode backstop: refuse mutating calls even if the model ignores the
 	// directive, so a weak model can't change anything while planning.
-	if a.planMode.Load() && a.reg.Mutates(c.Name, action) && !(a.readOnlyRun && c.Name == "run") {
-		msg := fmt.Sprintf("plan mode is ON — %s.%s was NOT run. Don't retry it; list it as a step in your plan, then finish.", c.Name, action)
+	if a.planMode.Load() && a.reg.Mutates(name, action) && !(a.readOnlyRun && name == "run") {
+		msg := fmt.Sprintf("plan mode is ON — %s was NOT run. Don't retry it; list it as a step in your plan, then finish.", label)
 		if a.readOnly {
-			msg = fmt.Sprintf("read-only mode — %s.%s was NOT run: nothing may be changed. Don't retry it; say in your answer what you would change.", c.Name, action)
+			msg = fmt.Sprintf("read-only mode — %s was NOT run: nothing may be changed. Don't retry it; say in your answer what you would change.", label)
 		}
-		a.emit("observation", map[string]any{"tool": c.Name, "action": action, "is_error": true, "content": msg})
+		a.emit("observation", map[string]any{"tool": name, "action": action, "is_error": true, "content": msg})
 		return llm.ToolResult(c.ID, c.Name, msg), true
 	}
 
 	if f := a.callGate; f != nil {
-		if msg := f(ctx, c.Name, action, params); msg != "" {
-			a.emit("observation", map[string]any{"tool": c.Name, "action": action, "is_error": true, "content": msg})
+		if msg := f(ctx, name, action, params); msg != "" {
+			a.emit("observation", map[string]any{"tool": name, "action": action, "is_error": true, "content": msg})
 			return llm.ToolResult(c.ID, c.Name, msg), true
 		}
 	}
 
-	res := a.reg.Dispatch(ctx, c.Name, action, params)
+	res := a.reg.Dispatch(ctx, name, action, params)
 	content := res.Content
 	// An empty-action error already carries a concrete example; piling the full
 	// schema and learned hints on top just buries it for a weak model — keep it to
@@ -3157,7 +3193,7 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 		content = argWarn + "\n" + content
 	}
 	a.emit("observation", map[string]any{
-		"tool": c.Name, "action": action, "is_error": res.IsError, "content": content,
+		"tool": name, "action": action, "is_error": res.IsError, "content": content,
 		"path": params["path"], // lets the UI pick a syntax lexer by extension
 	})
 	if res.Diff != "" {
@@ -3289,6 +3325,39 @@ func (a *Agent) debugArgs(args ...any) []any {
 // visibly sent but could not be recovered at all (a stringified params blob that
 // isn't valid JSON): empty otherwise, and only surfaced to the model when the
 // resulting call actually errors — see execOne.
+// resolvedCall is a tool call as it runs: the registered tool and action it
+// reaches, its params, and what to tell the model instead when it can't run.
+type resolvedCall struct {
+	tool, action string
+	params       map[string]any
+	warn         string // params were sent but nothing could be recovered (see parseArgs)
+	refuse       string // a Leaf call missing a required parameter: not run
+}
+
+// resolveCall reads a tool call. With the Leaf tool set on, a Leaf call
+// (Read, Write, …) is mapped onto the file or run action behind it, and any
+// other name is refused: the model was offered nothing else. Without it, the
+// call is the fat {"action", "params"} form, normalized as Dispatch would.
+// reg may be nil: the call is then parsed but not normalized.
+func resolveCall(reg *tool.Registry, tc llm.ToolCall) resolvedCall {
+	if reg.Leaf() {
+		if !reg.IsLeafName(tc.Name) {
+			return resolvedCall{tool: tc.Name, params: map[string]any{}, refuse: reg.UnknownLeaf(tc.Name)}
+		}
+		args := decodeObj(tc.Arguments)
+		if args == nil {
+			args = map[string]any{}
+		}
+		t, action, params, refuse, _ := reg.LeafCall(tc.Name, args)
+		return resolvedCall{tool: t, action: action, params: params, refuse: refuse}
+	}
+	action, params, warn := parseArgs(tc.Arguments)
+	if reg != nil {
+		action, params = reg.Normalize(tc.Name, action, params)
+	}
+	return resolvedCall{tool: tc.Name, action: action, params: params, warn: warn}
+}
+
 func parseArgs(raw string) (action string, params map[string]any, warn string) {
 	m := decodeObj(raw)
 	if m == nil {

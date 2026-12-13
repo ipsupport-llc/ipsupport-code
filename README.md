@@ -173,6 +173,21 @@ default), `"responses"`, or `"auto"` — read the server's model list before the
 first request and use `/responses` for a model listed as served only there
 (copilot's default). Any other value stops the config from loading.
 
+A provider's `tool_style` picks the tools the model is offered. Unset, it is
+ipsupport-code's own: a handful of tools (`file`, `run`, `git`, …) that each take
+an action and its params. `"leaf"` offers five flat tools instead — `Read`,
+`Write`, `Edit`, `Glob` and `Bash`, with plain named parameters — under a short
+prompt of its own: the set some small coding models are trained on (the Leaf
+harness of [FrogNano](https://github.com/microsoft/FrogNano)), and a shape most
+other models know. Each call still goes through the same permission policy,
+approvals and sandbox. There is no `git`, `web`, `done`, `skill`, `agent` or
+`history` tool with it.
+
+```sh
+./ipsupport-code config set llm.tool_style leaf                 # the local connection
+./ipsupport-code config set providers.<name>.tool_style leaf     # a provider
+```
+
 For an endpoint that only issues short-lived keys, give the provider a command
 that prints one instead of a key:
 
@@ -430,6 +445,15 @@ To point a single run at a different provider or model without touching
                  -override providers.openai.model=gpt-5 "task"       # …and its model
 ```
 
+The repetition check cuts off a reply that writes the same text twice in a row.
+If it stops output that legitimately repeats itself, `disable_loop_detection`
+turns it off for one connection (`config list` shows it for each); for a single
+run:
+
+```sh
+./ipsupport-code -override providers.openai.disable_loop_detection=true "task"
+```
+
 ```sh
 ./ipsupport-code -new "fresh task"              # ignore the saved session
 ./ipsupport-code -session review "look at X"    # start a named thread
@@ -466,7 +490,8 @@ network. The git tool's own git runs there too, since a status or diff runs the
 filters the repository's config names. Where there is no such sandbox, or the
 workspace or its repository sits in a temp or cache dir, commands and the git
 tool are refused too, and the run says why. The session is neither restored nor
-saved, and nothing is learned from it — not even from an approval answer; a run
+saved, no trace is written (it would hold the task, piped text included, and
+the answer), and nothing is learned from it — not even from an approval answer; a run
 whose own files (trace, usage, skills, lessons, settings) would land in the
 workspace or its repository doesn't start. A repository nested inside the
 workspace with its git dir kept elsewhere is not looked for. On Linux a
@@ -1029,7 +1054,8 @@ edit at your own risk.)
 - **Project instructions.** Reads a `CLAUDE.md` / `AGENTS.md` / `.agent/instructions.md`
   from the workspace into the system prompt.
 - **Trace = dataset.** Every step (goal, tool call, observation, final, lesson) is
-  appended as JSONL to `~/.config/ipsupport-code/traces.jsonl`.
+  appended as JSONL to `~/.config/ipsupport-code/traces.jsonl` (not in a
+  `-read-only` run).
 - **Usage ledger.** Token spend is recorded per day and per provider/model to
   `~/.config/ipsupport-code/usage.json` and accumulates across runs; `/usage`
   shows today / 7-day / 30-day / all-time rollups, with `clear`, `purge <days>`,

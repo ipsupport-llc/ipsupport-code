@@ -12,6 +12,7 @@ type Registry struct {
 	order        []string
 	tools        map[string]Tool
 	actionToTool map[string][]string // an action can be owned by >1 tool (e.g. "search")
+	leaf         bool                // offer the Leaf tool set (see leaf.go)
 }
 
 // NewRegistry indexes tools by name and their actions by owning tool(s).
@@ -31,6 +32,9 @@ func NewRegistry(ts ...Tool) *Registry {
 // per tool, with the action enum and a freeform params object. Kept tiny on
 // purpose so small models prefill it fast.
 func (r *Registry) OpenAITools() []map[string]any {
+	if r.leaf {
+		return r.leafOpenAITools()
+	}
 	out := make([]map[string]any, 0, len(r.order))
 	for _, name := range r.order {
 		t := r.tools[name]

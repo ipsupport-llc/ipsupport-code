@@ -567,6 +567,11 @@ func (c *OpenAIClient) roundTrip(ctx context.Context, buf []byte, t *tuning, res
 			return msg, nil
 		}
 		lastErr = err
+		if IsDegenerateOutput(err) {
+			// Not retried; the text written before the cut goes back with the
+			// error (see streamText.cut).
+			return msg, err
+		}
 		// Grown even when no retry follows: the next request — the next turn,
 		// with an even longer prompt — would be cut off the same way.
 		var quiet *silentError
@@ -708,7 +713,8 @@ func (e *phraseRepeatError) Error() string {
 // checkPhraseRepeat reports a degenerate loop when the trailing
 // phraseRepeatMatchLen bytes of ONE CHANNEL's live output so far (reasoning
 // text or content text — never both mixed together) also occur earlier
-// within that same channel's preceding phraseRepeatWindow bytes.
+// within that same channel's preceding phraseRepeatWindow bytes, and the
+// text between the two copies has just been written twice in a row.
 func checkPhraseRepeat(all string) error {
 	if len(all) < phraseRepeatMatchLen*2 {
 		return nil
@@ -725,8 +731,21 @@ func checkPhraseRepeat(all string) error {
 	if winStart < 0 {
 		winStart = 0
 	}
-	haystack := all[winStart : len(all)-phraseRepeatMatchLen]
-	if strings.Contains(haystack, tail) {
+	// A match alone is not a loop. Reported live: a JSON array of one record
+	// per item, where only a short id changes from one record to the next, has
+	// an 80-byte stretch between two ids that matches the record before it. A
+	// loop repeats WHOLE periods: so take the distance to the nearest earlier
+	// copy as the period and require the last two periods to be identical. A
+	// list of records never passes, since each whole period holds its own id;
+	// a real loop is caught one period later than a bare match would catch it.
+	n := len(all)
+	haystack := all[winStart : n-phraseRepeatMatchLen]
+	i := strings.LastIndex(haystack, tail)
+	if i < 0 {
+		return nil
+	}
+	p := n - phraseRepeatMatchLen - (winStart + i) // distance between the two copies
+	if n >= 2*p && all[n-p:] == all[n-2*p:n-p] {
 		return &phraseRepeatError{tail}
 	}
 	return nil
@@ -1030,14 +1049,14 @@ func (c *OpenAIClient) parseStream(r io.Reader, tick, alive func(), maxTk int, r
 			}
 			d := ch.Choices[0].Delta
 			if err := text.addContent(d.Content); err != nil {
-				return Message{}, err
+				return text.cut(), err
 			}
 			rc := d.ReasoningContent
 			if rc == "" {
 				rc = d.Reasoning
 			}
 			if err := text.addReasoning(rc); err != nil {
-				return Message{}, err
+				return text.cut(), err
 			}
 			for _, tc := range d.ToolCalls {
 				cur, ok := calls[tc.Index]
@@ -1175,6 +1194,11 @@ func (s *streamText) addReasoning(d string) error {
 	s.reasoning.WriteString(d)
 	return s.live(d, &s.c.liveReasoning)
 }
+
+// cut is the answer text written before a repetition check stopped the
+// stream: returned with the error, so a caller with nothing else to show can
+// still hand over what the model had written.
+func (s *streamText) cut() Message { return Message{Content: s.content.String()} }
 
 // live mirrors d into the live view and its own channel's buffer, runs the
 // repetition checks against that channel alone, and counts the progress.

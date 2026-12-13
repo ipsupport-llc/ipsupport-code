@@ -329,11 +329,11 @@ func (c *OpenAIClient) parseResponsesStream(r io.Reader, tick, alive func(), max
 		switch ev.Type {
 		case "response.output_text.delta":
 			if err := text.addContent(ev.Delta); err != nil {
-				return Message{}, err
+				return text.cut(), err
 			}
 		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
 			if err := text.addReasoning(ev.Delta); err != nil {
-				return Message{}, err
+				return text.cut(), err
 			}
 		case "response.output_item.added", "response.output_item.done":
 			if ev.Item == nil || ev.Item.Type != "function_call" {

@@ -104,6 +104,12 @@ type LLM struct {
 	// to this failure mode is exactly what it exists for, so a strong provider
 	// (e.g. a hosted Claude/OpenAI connection) can opt out per-connection.
 	DisableLoopDetection bool `json:"disable_loop_detection,omitempty"`
+	// ToolStyle picks the tools the model is offered: "" for ipsupport-code's
+	// own (file, run, git, … taking an action and params), "leaf" for five flat
+	// tools — Read, Write, Edit, Glob, Bash — with plain named parameters, the
+	// set some small coding models are trained on. Leaf has no git, web, done,
+	// skill, agent or history tool.
+	ToolStyle string `json:"tool_style,omitempty"`
 	// Extra is resolved per request (NOT persisted here): extra top-level body
 	// params merged into the chat request — used for per-model reasoning controls
 	// (see Config.Reasoning), whose shape varies by provider.
@@ -127,7 +133,7 @@ type WireAPI string
 
 // checkWireAPI refuses a request format the client doesn't know: a typo would
 // otherwise mean chat, and show only as a model the server says it doesn't
-// serve. Checked on the user's own file only — a workspace's connection
+// serve. A tool_style typo likewise, which would silently mean the default. Checked on the user's own file only — a workspace's connection
 // settings are thrown away (see Load), so a bad value there must not stop a
 // run either.
 func checkWireAPI(cfg Config) error {
@@ -138,11 +144,23 @@ func checkWireAPI(cfg Config) error {
 		}
 		return fmt.Errorf("%s: wire_api %q: want chat, responses or auto", where, w)
 	}
+	style := func(where, s string) error {
+		if s == "" || s == "leaf" {
+			return nil
+		}
+		return fmt.Errorf("%s: tool_style %q: want leaf, or leave it unset", where, s)
+	}
 	if err := check("llm", cfg.LLM.WireAPI); err != nil {
+		return err
+	}
+	if err := style("llm", cfg.LLM.ToolStyle); err != nil {
 		return err
 	}
 	for name, p := range cfg.Providers {
 		if err := check("providers."+name, p.WireAPI); err != nil {
+			return err
+		}
+		if err := style("providers."+name, p.ToolStyle); err != nil {
 			return err
 		}
 	}

@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -10364,6 +10365,14 @@ func TestReadOnlyBuild(t *testing.T) {
 	if _, err := os.Stat(a.sessionPath()); !os.IsNotExist(err) {
 		t.Errorf("a read-only session was saved: %v", err)
 	}
+	// Nor a trace: it would hold the task, piped text included, and the answer.
+	a.emit("goal", map[string]any{"text": "review this diff"})
+	if a.fileTracer != nil {
+		t.Error("a read-only run has a trace file")
+	}
+	if _, err := os.Stat(a.cfg.TracePath); !os.IsNotExist(err) {
+		t.Errorf("a read-only run wrote the trace: %v", err)
+	}
 
 	// Without -read-only nothing of this applies.
 	plain, cleanup2, err := build(t.TempDir(), "", []string{"sandbox=off"}, false, bufio.NewReader(strings.NewReader("")), "")
@@ -10373,6 +10382,9 @@ func TestReadOnlyBuild(t *testing.T) {
 	defer cleanup2()
 	if on, _ := plain.ag.ReadOnly(); on || plain.ag.PlanMode() {
 		t.Error("a plain build is in read-only or plan mode")
+	}
+	if plain.fileTracer == nil {
+		t.Error("a plain build has no trace")
 	}
 	if mode, spec := plain.sandboxSpec(plain.hostSandboxRoot()); mode != sandbox.Off || len(spec.WritableRoots) == 0 || spec.WritableRoots[0] != plain.hostSandboxRoot() {
 		t.Errorf("a plain build's sandbox changed: %q %+v", mode, spec)
@@ -11340,5 +11352,115 @@ func TestPlainRunPrintsTheUnknownWindowNote(t *testing.T) {
 	got, _ := io.ReadAll(r)
 	if !strings.Contains(string(got), "context size of m is unknown") {
 		t.Errorf("stderr = %q, want the note", got)
+	}
+}
+
+// With tool_style "leaf" the model gets the Leaf prompt and catalog: no
+// teaching of the fat tools' shape, no skills or delegate roster it has no
+// tool for, and the jail line naming the tools it does have.
+func TestLeafToolStyleWiresPromptAndCatalog(t *testing.T) {
+	setHome(t, t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a, cleanup, err := build(t.TempDir(), "", []string{"sandbox=off", "llm.tool_style=leaf"}, false, bufio.NewReader(strings.NewReader("")), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if list := a.skills.List(); len(list) == 0 || a.skills.SetEnabled(list[0].Name, true) != nil {
+		t.Fatal("no skill to enable")
+	}
+	p := a.systemPrompt()
+	if !strings.HasPrefix(p, tool.LeafPrompt) || strings.Contains(p, `{"action"`) {
+		t.Errorf("leaf prompt = %q", p)
+	}
+	if !strings.Contains(p, "no tool (Read, Write, Edit, Glob, Bash)") || strings.Contains(p, "## Skills") {
+		t.Errorf("leaf prompt environment = %q", p)
+	}
+	var names []string
+	for _, ts := range a.ag.ToolSchemas() {
+		names = append(names, ts["function"].(map[string]any)["name"].(string))
+	}
+	if strings.Join(names, " ") != "Read Write Edit Glob Bash" {
+		t.Errorf("catalog = %v", names)
+	}
+
+	plain, cleanup2, err := build(t.TempDir(), "", []string{"sandbox=off"}, false, bufio.NewReader(strings.NewReader("")), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup2()
+	if list := plain.skills.List(); len(list) == 0 || plain.skills.SetEnabled(list[0].Name, true) != nil {
+		t.Fatal("no skill to enable")
+	}
+	if p := plain.systemPrompt(); strings.HasPrefix(p, tool.LeafPrompt) || !strings.Contains(p, "## Skills") {
+		t.Error("the Leaf prompt without tool_style, or no skills section")
+	}
+	if s := plain.ag.ToolSchemas(); s[0]["function"].(map[string]any)["name"] == "Read" {
+		t.Error("the Leaf catalog without tool_style")
+	}
+}
+
+// config list shows disable_loop_detection for each connection, false when
+// unset: it is the switch for output the repetition check stops, and an unset
+// false is left out of the file.
+func TestConfigListShowsLoopDetection(t *testing.T) {
+	cfg := config.Default()
+	cfg.Providers = map[string]config.LLM{"gw": {BaseURL: "https://gw.example/v1"}, "on": {DisableLoopDetection: true}}
+	lines := withLoopDetection(config.Flatten(cfg), cfg)
+	want := map[string]string{
+		"llm.disable_loop_detection":          "false",
+		"providers.gw.disable_loop_detection": "false",
+		"providers.on.disable_loop_detection": "true",
+	}
+	got := map[string]string{}
+	for _, l := range lines {
+		k, v, _ := strings.Cut(l, "\t")
+		if _, ok := want[k]; ok {
+			if _, dup := got[k]; dup {
+				t.Errorf("%s listed twice", k)
+			}
+			got[k] = v
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("listed %v, want %v", got, want)
+	}
+	if !sort.StringsAreSorted(lines) {
+		t.Error("list is not sorted")
+	}
+
+	setHome(t, t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	out := captureStdout(t, func() { runConfig(t.TempDir(), []string{"list"}) })
+	if !strings.Contains(out, "llm.disable_loop_detection\tfalse") {
+		t.Errorf("config list = %q, want llm.disable_loop_detection", out)
+	}
+}
+
+// A one-shot answer cut off for repeating itself, twice, still prints what the
+// model had written, and the run still fails.
+func TestRunOnePrintsTheCutAnswer(t *testing.T) {
+	sentence := "Every record in this list repeats the same long sentence over and over again. "
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, d := range append([]string{"[partial answer] "}, slices.Repeat([]string{sentence}, 4)...) {
+			b, _ := json.Marshal(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": d}}}})
+			fmt.Fprintf(w, "data: %s\n\n", b)
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	a := tuiTestApp(t, srv.URL)
+	if err := a.wire(); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	out := captureStdout(t, func() { err = a.runOne(context.Background(), "list them") })
+	if err == nil {
+		t.Error("the run did not fail")
+	}
+	if !strings.HasPrefix(out, "[partial answer] "+sentence) {
+		t.Errorf("stdout = %q, want the cut answer", out)
 	}
 }

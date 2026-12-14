@@ -1408,6 +1408,11 @@ var leafWords = strings.NewReplacer(
 	" run.shell works:", " Bash works:",
 	" Commands (run) and git are blocked too:", " Commands (Bash) are blocked too:",
 	"you may change files, run commands and use git again", "you may change files and run commands again",
+	// The file tool's own errors, which reach a Leaf model as they are.
+	" Use run (e.g. `file ", " Use Bash (e.g. `file ",
+	"edit: empty 'find'", "Edit: empty 'old_string'",
+	"edit: 'find' text", "Edit: 'old_string' text",
+	"rewrite it with write,", "rewrite it with Write,",
 )
 
 // words is s as this agent's model should read it: with the Leaf tool set on,
@@ -3230,6 +3235,9 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 	// re-sending the same broken shape trying to satisfy it.
 	if res.IsError && argWarn != "" {
 		content = argWarn + "\n" + content
+	}
+	if res.IsError {
+		content = a.words(content)
 	}
 	a.emit("observation", map[string]any{
 		"tool": name, "action": action, "is_error": res.IsError, "content": content,

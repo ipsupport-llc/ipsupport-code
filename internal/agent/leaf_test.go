@@ -215,6 +215,37 @@ func TestLeafErrorsCarryNoFatSchema(t *testing.T) {
 	}
 }
 
+// The file tool's own errors name Leaf tools and parameters to a Leaf model:
+// "use run" or "'find' text" points it at things it was never offered.
+func TestLeafErrorsNameLeafTools(t *testing.T) {
+	reg, dir := leafRegistry(t)
+	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), []byte{0, 1, 2, 0, 3}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := &scriptedLLM{steps: []scriptStep{
+		call(toolCallReply("1", "Read", `{"file_path":"blob.bin"}`)),
+		call(toolCallReply("2", "Edit", `{"file_path":"a.txt","old_string":"absent","new_string":"x"}`)),
+		reply("ok"),
+	}}
+	tr, err := New(fake, reg, nil, nil, "", 10).Run(context.Background(), "edit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := toolResults(tr.Messages)
+	if len(res) != 2 {
+		t.Fatalf("results = %v", res)
+	}
+	if !strings.Contains(res[0].Content, "Use Bash") || strings.Contains(res[0].Content, "Use run") {
+		t.Errorf("binary read = %q", res[0].Content)
+	}
+	if !strings.Contains(res[1].Content, "'old_string' text not present") || strings.Contains(res[1].Content, "'find'") {
+		t.Errorf("edit miss = %q", res[1].Content)
+	}
+}
+
 // Every injected text that names the fat tools has a Leaf wording, and the
 // Leaf wording names none of them.
 func TestLeafWordsCoverTheInjectedTexts(t *testing.T) {

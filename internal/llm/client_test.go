@@ -1472,3 +1472,85 @@ func TestTheWaitGrowsWithoutARetry(t *testing.T) {
 		t.Errorf("wait for the next request = %v, want 40ms", got)
 	}
 }
+
+// streamPhraseCheck feeds s to checkPhraseRepeat the way the stream does, a
+// few bytes at a time, and returns the first error.
+func streamPhraseCheck(s string) error {
+	for n := 7; ; n += 7 {
+		if n > len(s) {
+			n = len(s)
+		}
+		if err := checkPhraseRepeat(s[:n]); err != nil {
+			return err
+		}
+		if n == len(s) {
+			return nil
+		}
+	}
+}
+
+// Reported live: a JSON array with one record per question, where only a
+// short id changes between records, tripped the phrase check — an 80-byte
+// stretch between two ids matched the record before it — and the run ended
+// as "stuck repeating the same phrase". A list of records is not a loop.
+func TestPhraseRepeatSparesRecordLists(t *testing.T) {
+	var long, short strings.Builder
+	long.WriteString("[\n")
+	short.WriteString("[\n")
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&long, `  {"id": "topic-item-%03d", "answer": ["a"], "confidence": "high", "issue": ""},`+"\n", i)
+		fmt.Fprintf(&short, `  {"id": "x%d", "answer": ["a"], "confidence": "high", "issue": ""},`+"\n", i)
+	}
+	for name, s := range map[string]string{"long ids": long.String(), "short ids": short.String()} {
+		if err := streamPhraseCheck(s); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The loops the check exists for are still caught: a sentence written back to
+// back, and a record repeated whole.
+func TestPhraseRepeatStillCatchesLoops(t *testing.T) {
+	sentence := "We decided to use Q-Learning (Reinforcement Learning) instead of a simple Perceptron because the agent must learn from delayed rewards. "
+	record := `  {"id": "topic-item-007", "answer": ["a"], "confidence": "high", "issue": ""},` + "\n"
+	// Shorter than the 80-byte match: its period is caught as two records.
+	short := `  {"id": "x7", "answer": ["a"], "confidence": "high", "issue": ""},` + "\n"
+	for name, s := range map[string]string{
+		"sentence":     "Plan:\n" + strings.Repeat(sentence, 3),
+		"record":       "[\n" + strings.Repeat(record, 3),
+		"short record": "[\n" + strings.Repeat(short, 5),
+	} {
+		var pe *phraseRepeatError
+		if err := streamPhraseCheck(s); !errors.As(err, &pe) {
+			t.Errorf("%s: err = %v, want a phraseRepeatError", name, err)
+		}
+	}
+}
+
+// A reply stopped for repeating itself comes back with the text written before
+// the cut, so a caller with nothing else can still hand it over.
+func TestChatReturnsTheCutText(t *testing.T) {
+	sentence := `The user wants to build a "hero's path" simulation in Go with visible learning/weights. `
+	chunks := []string{fmt.Sprintf(`{"choices":[{"delta":{"content":%q}}]}`, "Answer: ")}
+	for i := 0; i < 6; i++ {
+		chunks = append(chunks, fmt.Sprintf(`{"choices":[{"delta":{"content":%q}}]}`, sentence))
+	}
+	cl := NewOpenAIClient(config.LLM{BaseURL: sseServer(t, chunks...), Model: "fake"})
+	msg, err := cl.Chat(context.Background(), []Message{User("go")}, nil)
+	if !IsDegenerateOutput(err) {
+		t.Fatalf("err = %v, want a collapse", err)
+	}
+	if !strings.HasPrefix(msg.Content, "Answer: "+sentence) {
+		t.Errorf("content = %q, want the text before the cut", msg.Content)
+	}
+}
+
+// The cut text is cleaned like a whole reply: leaked channel tokens don't
+// reach the terminal through a printed partial answer.
+func TestCutTextDropsChannelTokens(t *testing.T) {
+	s := &streamText{}
+	s.content.WriteString("<|channel|>final<|message|>[1, 2")
+	if got := s.cut().Content; got != stripChannelTokens("<|channel|>final<|message|>[1, 2") || strings.Contains(got, "<|") {
+		t.Errorf("cut = %q", got)
+	}
+}

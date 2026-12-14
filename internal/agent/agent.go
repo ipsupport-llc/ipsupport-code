@@ -61,6 +61,10 @@ type Transcript struct {
 	// MadeUp is set when the final answer ended with an "(actions this turn …)"
 	// list the model wrote itself, which was cut from it (see dropMadeUpRecord).
 	MadeUp bool
+	// Partial is what the model had written when its reply was cut off for
+	// repeating itself, on a run that ends with an error before anything ran:
+	// a one-shot caller prints it rather than lose a mostly-written answer.
+	Partial string
 }
 
 // Agent holds the wiring for a run. The knowledge base and tracer may be nil.
@@ -324,19 +328,19 @@ func (a *Agent) turnNote(hist []llm.Message) string {
 	switch {
 	case a.readOnly:
 		if a.readOnlyRun {
-			parts = append(parts, readOnlyDirective+readOnlyRunNote)
+			parts = append(parts, a.words(readOnlyDirective+readOnlyRunNote))
 		} else {
-			parts = append(parts, readOnlyDirective+readOnlyNoRunNote)
+			parts = append(parts, a.words(readOnlyDirective+readOnlyNoRunNote))
 		}
 	case a.planMode.Load():
 		// Every task while it is on, not once: the directive must survive the
 		// history trimming its first mention away.
-		parts = append(parts, planDirective)
+		parts = append(parts, a.words(planDirective))
 	case planNotedIn(hist):
 		// Read off the history rather than remembered in a field: a restored
 		// session, or an agent rebuilt by wire(), starts with the ON directive
 		// already in its history and no memory of having sent it.
-		parts = append(parts, planOffNote)
+		parts = append(parts, a.words(planOffNote))
 	}
 	if a.maxReturns > 0 && !a.planMode.Load() { // the judge decides, as in Run
 		parts = append(parts, goalCheckNote)
@@ -353,10 +357,10 @@ func planNotedIn(hist []llm.Message) bool {
 		if hist[i].Role != "user" {
 			continue
 		}
-		if strings.Contains(hist[i].Content, planOffNote) {
+		if strings.Contains(hist[i].Content, planOffNote) || strings.Contains(hist[i].Content, leafWords.Replace(planOffNote)) {
 			return false
 		}
-		if strings.Contains(hist[i].Content, planDirective) {
+		if strings.Contains(hist[i].Content, planDirective) || strings.Contains(hist[i].Content, leafWords.Replace(planDirective)) {
 			return true
 		}
 	}
@@ -493,9 +497,9 @@ func (a *Agent) switchMode(msgs *[]llm.Message, step int) {
 		return
 	}
 	if was := a.planMode.Swap(plan); was != plan {
-		note := planOffNote
+		note := a.words(planOffNote)
 		if plan {
-			note = planDirective
+			note = a.words(planDirective)
 		}
 		*msgs = append(*msgs, llm.User(Note(note)))
 	}
@@ -1274,11 +1278,12 @@ func actionsDigest(msgs []llm.Message, reg *tool.Registry) string {
 			continue
 		}
 		for j, tc := range m.ToolCalls {
-			action, params, _ := parseArgs(tc.Arguments)
-			if reg != nil {
-				action, params = reg.Normalize(tc.Name, action, params)
+			rc := resolveCall(reg, tc)
+			if rc.refuse != "" {
+				continue // not run: a required parameter was missing
 			}
-			switch tc.Name {
+			action, params := rc.action, rc.params
+			switch rc.tool {
 			case "file":
 				if action == "read" || action == "list" || action == "find" || action == "search" {
 					continue // read-only — not something the next task needs to be told "already happened"
@@ -1390,6 +1395,33 @@ func SubAgentSystemPrompt() string {
 - DO the task with tools (file/run/git/web/calc); never just describe how. If what you build or change is runnable, RUN it and report the real result.
 - Stay inside your working directory — all your paths resolve there.
 - Be thorough and complete: this is one shot. End with a single, self-contained final answer — your findings, the result, or exactly what you changed — written for the main assistant to use directly. Don't ask questions back.`)
+}
+
+// leafWords rewrites the tool names in the texts the harness injects into
+// the ones a Leaf catalog offers: told to use "file, run, git", a model that
+// has only Read, Write, Edit, Glob and Bash calls tools that aren't there.
+var leafWords = strings.NewReplacer(
+	"tools in THIS session — file (read/write/edit/append), run, git — that act", "tools in THIS session — Read, Write, Edit, Glob, Bash — that act",
+	"with your tools (file, run, git)", "with your tools (Read, Write, Edit, Glob, Bash)",
+	"read-only tools (file.read, file.list, web, calc)", "read-only tools (Read, Glob)",
+	"read-only tools (file.read, file.list, file.search, git's read actions, calc)", "read-only tools (Read, Glob)",
+	" run.shell works:", " Bash works:",
+	" Commands (run) and git are blocked too:", " Commands (Bash) are blocked too:",
+	"you may change files, run commands and use git again", "you may change files and run commands again",
+	// The file tool's own errors, which reach a Leaf model as they are.
+	" Use run (e.g. `file ", " Use Bash (e.g. `file ",
+	"edit: empty 'find'", "Edit: empty 'old_string'",
+	"edit: 'find' text", "Edit: 'old_string' text",
+	"rewrite it with write,", "rewrite it with Write,",
+)
+
+// words is s as this agent's model should read it: with the Leaf tool set on,
+// its tool names are the Leaf ones (see leafWords).
+func (a *Agent) words(s string) string {
+	if a.reg.Leaf() {
+		return leafWords.Replace(s)
+	}
+	return s
 }
 
 // planDirective rides in each plan-mode task's agent-note (see turnNote). Kept
@@ -1522,8 +1554,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 		// turn collapses too.
 		if err != nil && ctx.Err() == nil && !degenerateNudged && llm.IsDegenerateOutput(err) {
 			slog.Debug("degenerate turn", a.debugArgs("step", step+1, "err", err)...)
-			msgs = append(msgs, llm.User(degenerateNudge))
-			a.emit("nudge", map[string]any{"why": "collapsed", "told": degenerateNudge})
+			told := collapseNudge(assistant.Content, acted)
+			msgs = append(msgs, llm.User(told))
+			a.emit("nudge", map[string]any{"why": "collapsed", "told": told})
 			degenerateNudged = true
 			continue
 		}
@@ -1586,6 +1619,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				return tr, nil
 			}
 			tr.PromptTokens = promptTokens
+			if llm.IsDegenerateOutput(err) {
+				tr.Partial = assistant.Content
+			}
 			return tr, fmt.Errorf("llm chat (step %d): %w", step+1, err)
 		}
 		// The turn after a collapse came back whole: the push-back worked, and a
@@ -1683,8 +1719,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			// contents or claiming it "can't access your files" — and doing nothing
 			// via tools this run. Push back once, hard, before accepting it.
 			if !a.planMode.Load() && !refusalNudged && !acted && looksLikeRefusal(clean) {
-				msgs = append(msgs, llm.User(refusalNudge))
-				a.emit("nudge", map[string]any{"why": "refusal", "told": refusalNudge})
+				told := a.words(refusalNudge)
+				msgs = append(msgs, llm.User(told))
+				a.emit("nudge", map[string]any{"why": "refusal", "told": told})
 				refusalNudged = true
 				continue
 			}
@@ -1737,8 +1774,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				// the work it was doing. The judge reads that reply instead.
 				if a.nudgeIdle && !idleNudged && returns > 0 && !actedSinceReturn && acted {
 					idleNudged = true
-					msgs = append(msgs, llm.User(idleNudge))
-					a.emit("nudge", map[string]any{"idle": true, "told": idleNudge})
+					told := a.words(idleNudge)
+					msgs = append(msgs, llm.User(told))
+					a.emit("nudge", map[string]any{"idle": true, "told": told})
 					continue
 				}
 				// Everything else goes to the judge — including a model that
@@ -2191,6 +2229,8 @@ var harnessPrefixes = []string{
 	refusalNudge[:40],
 	idleNudge[:40],
 	degenerateNudge[:40], // one collapsed generation's push-back (found missing by review)
+	degenerateAnswerNudge[:40],
+	degenerateStartNudge[:40],
 	// Delivered background-job results. The doc comment above always claimed
 	// these were covered and the list never included them, so a finished
 	// sub-agent's entire answer reached the learning pass labelled as the
@@ -2267,6 +2307,33 @@ const goalReturnOpening = "The GOAL is NOT complete yet"
 // the transport aborted it. Deliberately concrete about what happened: a model
 // told only "try again" tends to resume the same sentence it was stuck on.
 const degenerateNudge = `Your last reply collapsed into repeating the same text over and over, and was cut off. Do not continue or restate it. Look at the LAST tool result you received, decide the single next concrete step from there, and take it with one tool call — or, if the work is finished, say so in one short sentence.`
+
+// degenerateAnswerNudge is degenerateNudge for a reply that WAS the work: an
+// answer written straight to the user's message, with no tool result to go
+// back to. Reported live: asked for a long JSON answer, the model was told
+// not to restate it and to finish in one sentence.
+const degenerateAnswerNudge = `Your reply was cut off because it looked like it was repeating itself. Write the complete answer again from the start.`
+
+// degenerateStartNudge is for a reply that looped in the model's thinking
+// before the run did anything: there is no answer to write again and no tool
+// result to go back to (found by review).
+const degenerateStartNudge = `Your reply was cut off because your thinking started repeating itself. Start again from the task: take the first step it needs — with a tool call if it needs one — or answer it if it needs none.`
+
+// collapseNudge picks the push-back for a collapsed reply from what it was
+// writing when it was cut (cut, the answer text so far) and whether the run
+// has called a tool. Answer text means the reply was the answer itself — after
+// reading a few files, too — so it is asked for again. Otherwise the loop was
+// in the model's thinking: back to the last tool result if there is one, or
+// back to the task if the run hasn't done anything yet.
+func collapseNudge(cut string, acted bool) string {
+	switch {
+	case strings.TrimSpace(cut) != "":
+		return degenerateAnswerNudge
+	case acted:
+		return degenerateNudge
+	}
+	return degenerateStartNudge
+}
 
 // stuckNudgeRepeat is injected when the model sent the exact same tool
 // call(s) as last turn — a literal repeat, whether it keeps failing or
@@ -3068,8 +3135,7 @@ func (a *Agent) anyMutating(calls []llm.ToolCall) bool {
 		if c.Name == "agent" {
 			return true
 		}
-		action, _, _ := parseArgs(c.Arguments)
-		if a.reg.Mutates(c.Name, action) {
+		if rc := resolveCall(a.reg, c); a.reg.Mutates(rc.tool, rc.action) {
 			return true
 		}
 	}
@@ -3077,10 +3143,21 @@ func (a *Agent) anyMutating(calls []llm.ToolCall) bool {
 }
 
 func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool) {
-	action, params, argWarn := parseArgs(c.Arguments)
 	// Judged as it will run: a missing or garbled action is recovered here, not
 	// only inside Dispatch after every check below has passed it by.
-	action, params = a.reg.Normalize(c.Name, action, params)
+	rc := resolveCall(a.reg, c)
+	name, action, params, argWarn := rc.tool, rc.action, rc.params, rc.warn
+	// What the model called it, for the messages it reads: with the Leaf tool
+	// set that is "Write", not file.write, which it was never offered.
+	label := name + "." + action
+	if a.reg.Leaf() {
+		label = c.Name
+	}
+	if rc.refuse != "" {
+		a.emit("tool_call", map[string]any{"tool": name, "action": action, "params": params})
+		a.emit("observation", map[string]any{"tool": name, "action": action, "is_error": true, "content": rc.refuse})
+		return llm.ToolResult(c.ID, c.Name, rc.refuse), true
+	}
 
 	// Risk scoring, if anything is listening. Called with the parsed call and
 	// nothing else: the observer decides what to score and what to compare it
@@ -3098,33 +3175,36 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 		// attach what it scored — the approval prompt fires further down this same
 		// call, on this same goroutine, and that is where a human answers for it.
 		// See internal/risk's context carrier for why a field would be wrong.
-		ctx, riskNote = f(ctx, c.Name, action, params)
+		ctx, riskNote = f(ctx, name, action, params)
 	}
-	a.emit("tool_call", map[string]any{"tool": c.Name, "action": action, "params": params, "risk": riskNote})
+	a.emit("tool_call", map[string]any{"tool": name, "action": action, "params": params, "risk": riskNote})
 
 	// Plan mode backstop: refuse mutating calls even if the model ignores the
 	// directive, so a weak model can't change anything while planning.
-	if a.planMode.Load() && a.reg.Mutates(c.Name, action) && !(a.readOnlyRun && c.Name == "run") {
-		msg := fmt.Sprintf("plan mode is ON — %s.%s was NOT run. Don't retry it; list it as a step in your plan, then finish.", c.Name, action)
+	if a.planMode.Load() && a.reg.Mutates(name, action) && !(a.readOnlyRun && name == "run") {
+		msg := fmt.Sprintf("plan mode is ON — %s was NOT run. Don't retry it; list it as a step in your plan, then finish.", label)
 		if a.readOnly {
-			msg = fmt.Sprintf("read-only mode — %s.%s was NOT run: nothing may be changed. Don't retry it; say in your answer what you would change.", c.Name, action)
+			msg = fmt.Sprintf("read-only mode — %s was NOT run: nothing may be changed. Don't retry it; say in your answer what you would change.", label)
 		}
-		a.emit("observation", map[string]any{"tool": c.Name, "action": action, "is_error": true, "content": msg})
+		a.emit("observation", map[string]any{"tool": name, "action": action, "is_error": true, "content": msg})
 		return llm.ToolResult(c.ID, c.Name, msg), true
 	}
 
 	if f := a.callGate; f != nil {
-		if msg := f(ctx, c.Name, action, params); msg != "" {
-			a.emit("observation", map[string]any{"tool": c.Name, "action": action, "is_error": true, "content": msg})
+		if msg := f(ctx, name, action, params); msg != "" {
+			a.emit("observation", map[string]any{"tool": name, "action": action, "is_error": true, "content": msg})
 			return llm.ToolResult(c.ID, c.Name, msg), true
 		}
 	}
 
-	res := a.reg.Dispatch(ctx, c.Name, action, params)
+	res := a.reg.Dispatch(ctx, name, action, params)
 	content := res.Content
 	// An empty-action error already carries a concrete example; piling the full
 	// schema and learned hints on top just buries it for a weak model — keep it to
 	// the one clean line.
+	// Keyed by the name the model used: for a Leaf call ("Write") there is no
+	// such registered tool, so no schema, example or learned hint is added —
+	// all are written in the fat tools' terms, which a Leaf model never saw.
 	if res.IsError && !strings.Contains(res.Content, "no action given") {
 		var extra []string
 		// On a misuse error, put the tool's schema right at the error — a weak
@@ -3156,8 +3236,11 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 	if res.IsError && argWarn != "" {
 		content = argWarn + "\n" + content
 	}
+	if res.IsError {
+		content = a.words(content)
+	}
 	a.emit("observation", map[string]any{
-		"tool": c.Name, "action": action, "is_error": res.IsError, "content": content,
+		"tool": name, "action": action, "is_error": res.IsError, "content": content,
 		"path": params["path"], // lets the UI pick a syntax lexer by extension
 	})
 	if res.Diff != "" {
@@ -3289,6 +3372,39 @@ func (a *Agent) debugArgs(args ...any) []any {
 // visibly sent but could not be recovered at all (a stringified params blob that
 // isn't valid JSON): empty otherwise, and only surfaced to the model when the
 // resulting call actually errors — see execOne.
+// resolvedCall is a tool call as it runs: the registered tool and action it
+// reaches, its params, and what to tell the model instead when it can't run.
+type resolvedCall struct {
+	tool, action string
+	params       map[string]any
+	warn         string // params were sent but nothing could be recovered (see parseArgs)
+	refuse       string // a Leaf call missing a required parameter: not run
+}
+
+// resolveCall reads a tool call. With the Leaf tool set on, a Leaf call
+// (Read, Write, …) is mapped onto the file or run action behind it, and any
+// other name is refused: the model was offered nothing else. Without it, the
+// call is the fat {"action", "params"} form, normalized as Dispatch would.
+// reg may be nil: the call is then parsed but not normalized.
+func resolveCall(reg *tool.Registry, tc llm.ToolCall) resolvedCall {
+	if reg.Leaf() {
+		if !reg.IsLeafName(tc.Name) {
+			return resolvedCall{tool: tc.Name, params: map[string]any{}, refuse: reg.UnknownLeaf(tc.Name)}
+		}
+		args := decodeObj(tc.Arguments)
+		if args == nil {
+			args = map[string]any{}
+		}
+		t, action, params, refuse, _ := reg.LeafCall(tc.Name, args)
+		return resolvedCall{tool: t, action: action, params: params, refuse: refuse}
+	}
+	action, params, warn := parseArgs(tc.Arguments)
+	if reg != nil {
+		action, params = reg.Normalize(tc.Name, action, params)
+	}
+	return resolvedCall{tool: tc.Name, action: action, params: params, warn: warn}
+}
+
 func parseArgs(raw string) (action string, params map[string]any, warn string) {
 	m := decodeObj(raw)
 	if m == nil {

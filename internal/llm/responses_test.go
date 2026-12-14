@@ -607,3 +607,16 @@ func TestCancelledLookupsAreNotCounted(t *testing.T) {
 		t.Errorf("answered %q after cancelled calls, want the list read and responses used", msg.Content)
 	}
 }
+
+// LiteLLM lists a model's prompt cap as max_input_tokens, which went unread:
+// every run said the window was unknown.
+func TestLookupModelReadsLiteLLMWindow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"data":[{"id":"gw-model","object":"model","created":0,"owned_by":"x","max_input_tokens":1048576,"max_output_tokens":65536}]}`)
+	}))
+	defer srv.Close()
+	info, ok := lookupModel(context.Background(), srv.URL, "", "gw-model", srv.Client())
+	if !ok || info.window != 1048576 {
+		t.Errorf("lookupModel = %+v, %v; want window 1048576", info, ok)
+	}
+}

@@ -153,6 +153,7 @@ func runKeyCmd(argv []string) (string, error) {
 	// The timeout kills the whole tree, and Run stops waiting on pipes a child
 	// left open (see procgroup.Set).
 	procgroup.Set(cmd)
+	detachConsole(cmd)
 	cmd.WaitDelay = keyCmdWaitDelay
 	err := cmd.Run()
 	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil {

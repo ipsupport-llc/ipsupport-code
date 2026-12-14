@@ -716,3 +716,32 @@ func TestSetModelDropsTheOldModelsWindow(t *testing.T) {
 		t.Errorf("after a switch = %+v, want small with no size", l)
 	}
 }
+
+// A tool_style typo stops the config from loading: it would otherwise mean
+// the default tools without a word.
+func TestToolStyleTypoIsAnError(t *testing.T) {
+	setHome(t, t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(GlobalPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		data string
+		ok   bool
+	}{
+		{`{"llm":{"tool_style":"leaf"}}`, true},
+		{`{"providers":{"gw":{"base_url":"https://gw.example/v1","tool_style":"leaf"}}}`, true},
+		{`{"llm":{"tool_style":"leef"}}`, false},
+		{`{"providers":{"gw":{"base_url":"https://gw.example/v1","tool_style":"flat"}}}`, false},
+	} {
+		if err := os.WriteFile(GlobalPath(), []byte(tc.data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(t.TempDir())
+		if tc.ok && err != nil {
+			t.Errorf("%s: %v", tc.data, err)
+		}
+		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "tool_style")) {
+			t.Errorf("%s: err %v, want one naming tool_style", tc.data, err)
+		}
+	}
+}

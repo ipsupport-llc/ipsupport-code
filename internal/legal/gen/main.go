@@ -150,9 +150,12 @@ func main() {
 	b.WriteString("\nData the risk model (internal/risk/model.bin) was trained from:\n")
 	b.WriteString("  gitleaks rule vocabulary            MIT, Copyright (c) 2019 Zachary Rice\n")
 	b.WriteString("  github/gitignore templates          CC0-1.0\n")
+	b.WriteString("\nText taken into ipsupport-code:\n")
+	b.WriteString("  " + leafTitle + "\n")
 	b.WriteString("\n" + Marker + "\n\n")
 	section(&b, "ipsupport-code", string(self))
 	section(&b, "Go", string(golicense))
+	section(&b, leafTitle, "MIT License\n\nCopyright (c) Microsoft Corporation.\n\n"+mitText)
 	for _, m := range mods {
 		section(&b, m.path+" "+m.version+" ("+m.spdx+")", strings.Join(m.texts, "\n\n"))
 	}
@@ -161,6 +164,10 @@ func main() {
 	}
 	fmt.Printf("wrote internal/legal/NOTICES.txt: %d modules\n", len(mods))
 }
+
+// leafTitle names the Leaf tool set's prompt and tool definitions
+// (internal/tool/leaf.go), taken from FrogNano's Leaf harness.
+const leafTitle = "Leaf tool set prompt and tool definitions (github.com/microsoft/FrogNano, MIT)"
 
 // Marker separates the summary /license shows from the full texts --license
 // adds. Kept in sync with internal/legal by legal_test.go.

@@ -106,9 +106,10 @@ func lookupModel(ctx context.Context, baseURL, apiKey, model string, hc *http.Cl
 	}
 	var out struct {
 		Data []struct {
-			ID            string `json:"id"`
-			ContextLength int    `json:"context_length"`
-			TopProvider   struct {
+			ID             string `json:"id"`
+			ContextLength  int    `json:"context_length"`
+			MaxInputTokens int    `json:"max_input_tokens"` // LiteLLM: the prompt cap
+			TopProvider    struct {
 				ContextLength int `json:"context_length"`
 			} `json:"top_provider"`
 			Capabilities struct {
@@ -131,7 +132,7 @@ func lookupModel(ctx context.Context, baseURL, apiKey, model string, hc *http.Cl
 		}
 		info = modelInfo{endpoints: m.SupportedEndpoints}
 		lim := m.Capabilities.Limits
-		for _, n := range []int{m.ContextLength, m.TopProvider.ContextLength, lim.MaxPromptTokens, lim.MaxContextWindowTokens} {
+		for _, n := range []int{m.ContextLength, m.TopProvider.ContextLength, m.MaxInputTokens, lim.MaxPromptTokens, lim.MaxContextWindowTokens} {
 			if n > 0 {
 				info.window = n
 				break

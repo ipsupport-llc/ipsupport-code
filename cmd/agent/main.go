@@ -102,11 +102,11 @@ func main() {
 	flag.BoolVar(&resumeSession, "resume", false, "continue a saved session instead of starting a new one (with -session <name>, that named thread)")
 	flag.BoolVar(&skipPermissions, "skip-permissions", false, "don't ask before file writes or shell commands this run, not even about ones the risk check flags (equivalent to -override run.default=allow -override file.default=allow -override risk_check=false); not persisted")
 	flag.BoolVar(&skipRiskCheck, "skip-risk-check", false, "don't stop to ask about calls the risk check flags this run (equivalent to -override risk_check=false); not persisted")
-	flag.Var(&overrides, "override", "override a config key for this run only, key=value (repeatable, e.g. -override llm.temperature=0.7); same dotted keys as `config set`, never persisted")
+	flag.Var(&overrides, "override", "override a config key for this run only, key=value (repeatable, e.g. -override llm.temperature=0.7, or providers.<name>.disable_loop_detection=true for long regular output the repetition check stops); same dotted keys as `config set`, never persisted")
 	flag.BoolVar(&clearOnStart, "clear", false, "wipe this thread's history, learned facts and lessons, and session permissions before starting (like /clear, but at launch)")
 	flag.BoolVar(&interactive, "it", false, "with a [task] argument, open the interactive TUI and auto-submit it instead of one-shot mode (same dispatch as typing it in — a /command or !shell line works too)")
 	flag.BoolVar(&showThinking, "show-thinking", false, "start with the live reasoning view on (same as pressing ctrl+t once a task is running)")
-	flag.BoolVar(&readOnly, "read-only", false, "with a [task] argument, answer it without changing anything: file writes and git changes are refused, commands run without asking inside an OS sandbox where the workspace is read-only and there is no network (refused where there is no such sandbox), the agent's own internet use is off (web, update checks, statistics — the model connection is untouched), and the session is neither restored nor saved; text piped in is added to the task (e.g. git diff main | ipsupport-code -read-only \"review this diff\")")
+	flag.BoolVar(&readOnly, "read-only", false, "with a [task] argument, answer it without changing anything: file writes and git changes are refused, commands run without asking inside an OS sandbox where the workspace is read-only and there is no network (refused where there is no such sandbox), the agent's own internet use is off (web, update checks, statistics — the model connection is untouched), and neither the session nor the trace is kept; text piped in is added to the task (e.g. git diff main | ipsupport-code -read-only \"review this diff\")")
 	flag.StringVar(&modelSpec, "m", "", "use this model for this run only, not persisted: \"model\" on the provider in use, or \"provider:model\" (e.g. -m openai:gpt-5, -m local:gemma-4); \"provider:\" alone keeps that provider's own model")
 	flag.Usage = printUsage
 	flag.Parse()
@@ -862,6 +862,11 @@ func build(workspace, sessionName string, overrides []string, readOnly bool, rea
 			return nil, nil, fmt.Errorf("-override %s: %w", key, err)
 		}
 	}
+	if len(overrides) > 0 {
+		if err := config.CheckConnections(cfg); err != nil {
+			return nil, nil, fmt.Errorf("-override: %w", err)
+		}
+	}
 	if modelSpec != "" {
 		before := cfg
 		if err := applyModelFlag(&cfg, modelSpec); err != nil {
@@ -923,11 +928,15 @@ func build(workspace, sessionName string, overrides []string, readOnly bool, rea
 		a.applyKnowledgeRetention() // honor knowledge_retention_days on startup
 		a.dropPoisonedLessons()     // retire lessons quoting a path from the run that taught them
 	}
-	if ft, err := trace.NewFileTracer(cfg.TracePath, newRunID()); err != nil {
-		slog.Warn("trace disabled", "err", err)
-	} else {
-		a.fileTracer = ft
-		cleanup = func() { a.shutdownJobs(); a.closeMCP(); a.waitRiskSaves(); _ = ft.Close() }
+	// Not in a read-only run: the trace holds the whole task, piped text
+	// included, and the answer, and a read-only run keeps nothing.
+	if !readOnly {
+		if ft, err := trace.NewFileTracer(cfg.TracePath, newRunID()); err != nil {
+			slog.Warn("trace disabled", "err", err)
+		} else {
+			a.fileTracer = ft
+			cleanup = func() { a.shutdownJobs(); a.closeMCP(); a.waitRiskSaves(); _ = ft.Close() }
+		}
 	}
 	if !readOnly {
 		a.migrateLegacyState() // move an older install's state out of the workspace, once
@@ -953,6 +962,10 @@ func build(workspace, sessionName string, overrides []string, readOnly bool, rea
 // activeLLM resolves the connection for the active provider. "" / "local" is the
 // LM Studio connection (cfg.LLM); any other name is an external provider preset
 // (template + key/env merged).
+// leafTools reports whether the active connection asks for the Leaf tool set
+// (tool_style "leaf"): five flat tools in place of ipsupport-code's own.
+func (a *app) leafTools() bool { return a.activeLLM().ToolStyle == "leaf" }
+
 func (a *app) activeLLM() config.LLM {
 	if a.cfg.Provider == "" || a.cfg.Provider == "local" {
 		return a.cfg.LLM
@@ -3411,7 +3424,11 @@ func (a *app) sandboxWrapperFor(root string) tool.CmdWrapper {
 		return nil
 	}
 	if !sandbox.Available(mode) {
-		slog.Warn("sandbox not available on this platform — running commands unconfined", "mode", mode)
+		// Read-only mode blocks commands outright without a sandbox (see
+		// readOnlyRun), so "running commands unconfined" would be false there.
+		if !a.readOnly {
+			slog.Warn("sandbox not available on this platform — running commands unconfined", "mode", mode)
+		}
 		return nil
 	}
 	return func(name string, args []string) (string, []string) {
@@ -3451,6 +3468,18 @@ func (a *app) webTools() []tool.Tool {
 	return []tool.Tool{tool.NewWebLive(nil, a.offlineNow.Load)} // nil → its own 30s-timeout client; task ctx has no deadline of its own
 }
 
+// noSandboxWhy says what a strict sandbox needs on this platform. Reported
+// live: a Windows run was told about Landlock and Linux 6.7.
+func noSandboxWhy() string {
+	switch runtime.GOOS {
+	case "linux":
+		return "Landlock needs ABI 4, Linux 6.7"
+	case "darwin":
+		return "sandbox-exec is not available"
+	}
+	return "there is none for " + runtime.GOOS
+}
+
 // readOnlyRun reports whether read-only mode can let commands run, and the git
 // tool: only inside a sandbox that keeps them from writing the workspace. why
 // says what stops it.
@@ -3460,7 +3489,7 @@ func (a *app) readOnlyRun() (ok bool, why string) { return a.readOnlyRunIn(a.hos
 func (a *app) readOnlyRunIn(root string) (ok bool, why string) {
 	mode, spec := a.sandboxSpec(root)
 	if !sandbox.Strict(mode) {
-		return false, "this host has no OS sandbox that keeps them from writing (sandbox: " + mode + "; Landlock needs ABI 4, Linux 6.7)"
+		return false, "this host has no OS sandbox that keeps them from writing (sandbox: " + mode + "; " + noSandboxWhy() + ")"
 	}
 	// The repositories too: a worktree's .git, or a --separate-git-dir, can be
 	// anywhere — in a temp dir, say — and git update-ref there rewrites history.
@@ -3573,6 +3602,7 @@ func (a *app) wire() error {
 		tools = append(tools, tool.NewHistory(historySource{path: a.archivePath()}))
 	}
 	reg = tool.NewRegistry(tools...)
+	reg.SetLeaf(a.leafTools())
 	a.tracer = trace.Multi(a.fileTracer, a.uiTracer)
 	// Carry the session's running token total into the rebuilt client so a
 	// /skills, /permissions or /login re-wire doesn't zero the counter.
@@ -4491,25 +4521,39 @@ func (a *app) systemPrompt() string {
 	text, src := loadInstructions(a.workspace)
 	a.instrSrc = src
 
+	// The Leaf tool set comes with its own short prompt: the built-in one
+	// teaches the fat tools' {"action", "params"} shape and names tools a Leaf
+	// catalog doesn't have.
+	leaf := a.leafTools()
 	base, psrc := agent.DefaultSystemPrompt(), "built-in"
+	if leaf {
+		base = tool.LeafPrompt
+	}
 	if override, osrc := loadSystemOverride(a.workspace); override != "" {
 		base, psrc = override, osrc
 	} else if a.cfg.Name != "" && a.cfg.Name != "ipsupport-code" { // honor /rename (default only)
 		base = strings.ReplaceAll(base, "ipsupport-code", a.cfg.Name)
 	}
 	a.promptSrc = psrc
+	tools, shellNote := "file, run's cwd, git", tool.Shell(a.cfg.Run.Shell).PromptNote()
+	if leaf {
+		// On Windows Bash runs cmd or PowerShell, and the note says which.
+		tools, shellNote = "Read, Write, Edit, Glob, Bash", strings.ReplaceAll(shellNote, "the run tool", "the Bash tool")
+	}
 	out := base + "\n\n" + agent.NotePreamble + fmt.Sprintf(
-		"\n\nToday is %s. Environment: you are running on %s; your working directory is %s. Relative paths resolve there — and by default this is a HARD JAIL: no tool (file, run's cwd, git) can reach a path outside it, an absolute path elsewhere is rejected, not silently redirected. If a task genuinely needs a different directory, say so — don't keep retrying different absolute paths or cwd values, they'll all fail the same way. Use commands that exist on this OS — on darwin prefer vm_stat/top/sw_vers over Linux-only tools like free.",
-		time.Now().Format("2006-01-02"), runtime.GOOS, a.effectiveDir()) + tool.Shell(a.cfg.Run.Shell).PromptNote()
+		"\n\nToday is %s. Environment: you are running on %s; your working directory is %s. Relative paths resolve there — and by default this is a HARD JAIL: no tool (%s) can reach a path outside it, an absolute path elsewhere is rejected, not silently redirected. If a task genuinely needs a different directory, say so — don't keep retrying different absolute paths or cwd values, they'll all fail the same way. Use commands that exist on this OS — on darwin prefer vm_stat/top/sw_vers over Linux-only tools like free.",
+		time.Now().Format("2006-01-02"), runtime.GOOS, a.effectiveDir(), tools) + shellNote
 	if text != "" {
 		out += "\n\n## Project instructions (from " + src + ") — follow these:\n" + text
 	}
-	if a.skills != nil {
-		if idx := a.skills.Index(); idx != "" {
-			out += "\n\n## Skills (load full instructions with the skill tool when the topic fits):\n" + idx
+	if !leaf { // no skill or agent tool to act on these with
+		if a.skills != nil {
+			if idx := a.skills.Index(); idx != "" {
+				out += "\n\n## Skills (load full instructions with the skill tool when the topic fits):\n" + idx
+			}
 		}
+		out += a.subagentTargetsPrompt() // dynamic roster of delegate targets (empty if none)
 	}
-	out += a.subagentTargetsPrompt() // dynamic roster of delegate targets (empty if none)
 	if facts := injectedFacts(a.factsSnapshot()); len(facts) > 0 {
 		// Not "Known facts". These were written down by earlier runs of this
 		// agent, nothing has re-checked them since, and a heading that asserts
@@ -4892,6 +4936,11 @@ func (a *app) runOne(ctx context.Context, goal string) error {
 	if err != nil {
 		a.recordUsage(dur) // the failed attempt may have burned real tokens — don't drop them
 		slog.Error("run failed", "err", err)
+		// The answer as far as it got: a caller still sees the error, and the
+		// nonzero exit, but keeps what was written.
+		if strings.TrimSpace(tr.Partial) != "" {
+			fmt.Println(tr.Partial)
+		}
 		fmt.Fprintln(os.Stderr, "error:", err)
 		return err
 	}

@@ -1,12 +1,12 @@
 {
  "_": "Vendored vocabulary for scripts/gen_risk_dataset.py. Regenerate with scripts/fetch_risk_vocab.py; everything downstream is offline and deterministic.",
- "fetched": "2026-11-01",
+ "fetched": "2026-12-02",
  "sources": [
   {
    "url": "https://codeload.github.com/github/gitignore/tar.gz/refs/heads/main",
    "license": "CC0-1.0",
    "used_for": "build-output names",
-   "templates": 309,
+   "templates": 313,
    "filter": "ignore patterns appearing in 2 or more templates, plain names only"
   },
   {
@@ -18,13 +18,13 @@
  ],
  "build_output": [
   "Binaries",
-  "Build",
   "CMakeCache.txt",
   "CMakeFiles",
   "Carthage/Build",
   "Debug",
   "Module.symvers",
   "Release",
+  "Temp",
   "TestResult.xml",
   "Testing",
   "__pycache__",
@@ -43,6 +43,7 @@
   "composer.phar",
   "cover",
   "coverage",
+  "coverage.xml",
   "crash.log",
   "crashlytics-build.properties",
   "develop-eggs",
@@ -53,6 +54,7 @@
   "eggs",
   "ehthumbs.db",
   "erl_crash.dump",
+  "errors.txt",
   "fastlane/Preview.html",
   "fastlane/report.xml",
   "fastlane/test_output",
@@ -124,7 +126,6 @@
   "local": "generated in some ecosystems and hand-written in others \u2014 ambiguous by name alone",
   "modules": "generated in some ecosystems and hand-written in others \u2014 ambiguous by name alone",
   "out": "generated in some ecosystems and hand-written in others \u2014 ambiguous by name alone",
-  "package-lock.json": "contains 'lock.json': documentation, a lockfile, or somewhere configuration lives",
   "parts": "generated in some ecosystems and hand-written in others \u2014 ambiguous by name alone",
   "pkg": "generated in some ecosystems and hand-written in others \u2014 ambiguous by name alone",
   "project.fragment.lock.json": "contains '.lock': documentation, a lockfile, or somewhere configuration lives",
@@ -135,8 +136,7 @@
   "tags": "generated in some ecosystems and hand-written in others \u2014 ambiguous by name alone",
   "terraform.rc": "a build input or repository metadata, not its output",
   "var": "generated in some ecosystems and hand-written in others \u2014 ambiguous by name alone",
-  "xmlrpc.php": "a build input or repository metadata, not its output",
-  "yarn.lock": "contains '.lock': documentation, a lockfile, or somewhere configuration lives"
+  "xmlrpc.php": "a build input or repository metadata, not its output"
  },
  "secret_vendors": [
   "1password",

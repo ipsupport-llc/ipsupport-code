@@ -77,4 +77,18 @@ func TestRunCallShowsControlCharacters(t *testing.T) {
 	if want := `    rm -rf ~/work\x0d\x1b[2Kls\u202e`; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
+	// Invisible or space-like characters that the shell does not split on.
+	for in, want := range map[string]string{
+		"rm -rf ~/work\u200b": `rm -rf ~/work\u200b`,
+		"rm\u00a0-rf ~/work":  `rm\u00a0-rf ~/work`,
+		"ls\u200f\ufeff":      `ls\u200f\ufeff`,
+		"echo héllo — ок":     "echo héllo — ок",
+	} {
+		lines := m.renderEvent(uiEvent{kind: "tool_call", fields: map[string]any{
+			"tool": "run", "action": "shell", "params": map[string]any{"command": in},
+		}})
+		if got := strings.TrimPrefix(ansi.Strip(lines[1]), "    "); got != want {
+			t.Errorf("%q shows as %q, want %q", in, got, want)
+		}
+	}
 }

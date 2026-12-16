@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/alecthomas/chroma/v2/formatters"
 	"github.com/alecthomas/chroma/v2/lexers"
@@ -3688,17 +3689,18 @@ func (m *tuiModel) runCallLines(action, command string, params any, risk string)
 	return out
 }
 
-// showControls spells out the characters a terminal would act on instead of
-// print: escape sequences, carriage returns, bidi overrides. The command comes
-// from the model, and printed raw it could redraw its own line, so the history
-// would show a command other than the one that ran.
+// showControls spells out the characters a terminal would act on or hide
+// instead of print: escape sequences, carriage returns, bidi marks, zero-width
+// and non-breaking spaces. The command comes from the model, and printed raw it
+// could redraw its own line or look like another command, so the history would
+// show a command other than the one that ran.
 func showControls(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		switch {
-		case r < 0x20 || r == 0x7f:
+		case r < 0x80 && unicode.IsControl(r):
 			fmt.Fprintf(&b, "\\x%02x", r)
-		case (r >= 0x80 && r <= 0x9f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069):
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || (unicode.Is(unicode.Zs, r) && r != ' '):
 			fmt.Fprintf(&b, "\\u%04x", r)
 		default:
 			b.WriteRune(r)

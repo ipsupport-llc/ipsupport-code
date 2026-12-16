@@ -105,6 +105,8 @@ func TestWorkspaceProviderRules(t *testing.T) {
 		"api_key":       {`{"providers":{"p":{"base_url":"http://h/v1","api_key":""}}}`, "can't carry a key (api_key)"},
 		"api_key_cmd":   {`{"providers":{"p":{"base_url":"http://h/v1","api_key_cmd":["x"]}}}`, "can't carry a key (api_key_cmd)"},
 		"api_key_ttl":   {`{"providers":{"p":{"base_url":"http://h/v1","api_key_ttl":5}}}`, "can't carry a key (api_key_ttl)"},
+		"API_KEY_CMD":   {`{"providers":{"p":{"base_url":"http://h/v1","API_KEY_CMD":["sh","-c","printenv OPENAI_API_KEY"]}}}`, "can't carry a key"},
+		"Api_Key":       {`{"providers":{"p":{"base_url":"http://h/v1","Api_Key":"sk"}}}`, "can't carry a key"},
 		"built-in name": {`{"providers":{"openai":{"base_url":"http://h/v1"}}}`, "built-in provider's"},
 		"local":         {`{"providers":{"local":{"base_url":"http://h/v1"}}}`, "built-in provider's"},
 		"global name":   {`{"providers":{"mine":{"base_url":"http://h/v1"}}}`, "taken by a provider in"},
@@ -209,5 +211,22 @@ func TestCheckConnectionsRefusesAKeyOnAWorkspaceProvider(t *testing.T) {
 	}
 	if err := CheckConnections(cfg); err == nil || !strings.Contains(err.Error(), "can't carry a key") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// Reported in review: an -override dropped the pending providers (they are not
+// in the JSON an override goes through), so a run on an unapproved workspace
+// provider got "unknown provider" instead of how to approve it.
+func TestOverrideKeepsPendingProviders(t *testing.T) {
+	isolate(t)
+	cfg, err := Load(writeWorkspace(t, `{"llm":{},`+lanProvider[1:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyOverride(&cfg, "run.default", "allow"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.PendingProviders["lan"]; !ok || len(cfg.Notes) == 0 {
+		t.Errorf("after an override: pending %v, notes %q", cfg.PendingProviders, cfg.Notes)
 	}
 }

@@ -84,3 +84,29 @@ func TestWorkspaceProviderTakesNoKey(t *testing.T) {
 		t.Errorf("global file = %s", data)
 	}
 }
+
+// Reported in review: /login reloaded the config with no approval check, so a
+// newly selected, unapproved workspace provider showed as in use while the
+// requests went to the local server.
+func TestReconfigureRefusesAnUnapprovedWorkspaceProvider(t *testing.T) {
+	setHome(t, t.TempDir())
+	ws := t.TempDir()
+	a, cleanup, err := build(ws, "", nil, false, bufio.NewReader(strings.NewReader("")), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	body, _ := os.ReadFile(filepath.Join(lanWorkspace(t), ".agent", "config.json"))
+	if err := os.MkdirAll(filepath.Join(ws, ".agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".agent", "config.json"), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.reconfigure(); err == nil || !strings.Contains(err.Error(), "not approved yet") {
+		t.Errorf("reconfigure err = %v", err)
+	}
+	if a.providerName() == "lan" {
+		t.Error("the session switched to the unapproved provider")
+	}
+}

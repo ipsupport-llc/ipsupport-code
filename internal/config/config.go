@@ -1118,6 +1118,7 @@ func ApplyOverride(cfg *Config, dotted, raw string) error {
 	// walks), so restoring them from the pre-mutation cfg can never clobber
 	// a real override.
 	next.Workspace = cfg.Workspace
+	next.PendingProviders, next.Notes = cfg.PendingProviders, cfg.Notes
 	next.LLM.Extra = cfg.LLM.Extra
 	for name, p := range next.Providers {
 		if orig, ok := cfg.Providers[name]; ok {

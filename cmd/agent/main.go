@@ -3823,6 +3823,12 @@ func (a *app) reconfigure() error {
 	if err != nil {
 		return err // the session keeps what it had, -m and its protection included
 	}
+	// As at startup: a provider that doesn't resolve, or one the workspace
+	// defined and the user hasn't approved, is refused, not quietly replaced
+	// by the local connection under its name.
+	if err := checkActiveProvider(cfg); err != nil {
+		return err
+	}
 	oldServers := a.cfg.McpServers
 	a.cfg = cfg
 	a.invalidateStaleMCP(oldServers)

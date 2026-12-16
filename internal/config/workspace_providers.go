@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -97,9 +98,12 @@ func workspaceProvider(name string, raw json.RawMessage, global map[string]LLM) 
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return LLM{}, err.Error()
 	}
-	for _, k := range []string{"api_key", "api_key_cmd", "api_key_ttl"} {
-		if _, ok := fields[k]; ok {
-			return LLM{}, fmt.Sprintf("a workspace provider can't carry a key (%s) — keys belong in %s", k, GlobalPath())
+	// By name in any case: json fills "API_KEY_CMD" into api_key_cmd too.
+	for f := range fields {
+		for _, k := range []string{"api_key", "api_key_cmd", "api_key_ttl"} {
+			if strings.EqualFold(f, k) {
+				return LLM{}, fmt.Sprintf("a workspace provider can't carry a key (%s) — keys belong in %s", f, GlobalPath())
+			}
 		}
 	}
 	_, builtin := ProviderTemplates[name]
@@ -113,6 +117,10 @@ func workspaceProvider(name string, raw json.RawMessage, global map[string]LLM) 
 	var p LLM
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return LLM{}, err.Error()
+	}
+	// And by what was decoded, whatever spelling got it there.
+	if p.HasKey() || p.APIKeyTTL != 0 {
+		return LLM{}, fmt.Sprintf("a workspace provider can't carry a key — keys belong in %s", GlobalPath())
 	}
 	if u, err := url.Parse(p.BaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return LLM{}, fmt.Sprintf("base_url %q: want an http:// or https:// address", p.BaseURL)

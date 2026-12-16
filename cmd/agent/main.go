@@ -848,6 +848,10 @@ func build(workspace, sessionName string, overrides []string, readOnly bool, rea
 	if err != nil {
 		return nil, nil, fmt.Errorf("load config: %w", err)
 	}
+	for _, n := range cfg.Notes {
+		fmt.Fprintln(os.Stderr, "note:", n)
+	}
+	approveWorkspaceProviders(&cfg, reader)
 	// -override/-skip-permissions apply in memory ONLY, right after loading and
 	// before anything else reads cfg (wire(), the session-name override just
 	// below, etc.) — same key=value shape as `config set`, but never written to
@@ -984,6 +988,36 @@ func (a *app) activeLLM() config.LLM {
 	return a.cfg.LLM
 }
 
+// approveWorkspaceProviders asks, in a terminal, about each provider the
+// workspace file defines and the user has not approved at its address yet:
+// prompts and file contents go there, and the file came with the checkout.
+// Without a terminal nothing is asked and they stay unused.
+func approveWorkspaceProviders(cfg *config.Config, reader *bufio.Reader) {
+	if len(cfg.PendingProviders) == 0 || reader == nil || !isTTY() {
+		return
+	}
+	for _, name := range cfg.PendingProviderNames() {
+		p := cfg.PendingProviders[name]
+		fmt.Printf("This workspace's .agent/config.json defines the provider %q at %s.\n", name, p.BaseURL)
+		if !askYN(reader, "Send prompts and file contents there when it is used?", false) {
+			continue
+		}
+		if err := config.ApproveWorkspaceProvider(cfg, name); err != nil {
+			fmt.Fprintln(os.Stderr, "error: approval not saved:", err)
+		}
+	}
+}
+
+// pendingProvider explains why a workspace provider the user hasn't approved
+// can't be used; "" for any other name.
+func pendingProvider(cfg config.Config, name string) string {
+	p, ok := cfg.PendingProviders[name]
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("provider %q is defined in this workspace's .agent/config.json (%s) and not approved yet — start ipsupport-code in this workspace in a terminal to approve it", name, p.BaseURL)
+}
+
 // checkActiveProvider rejects a configured provider that cannot be resolved,
 // with the same wording /ai use gives (see setProvider) — the two paths differ only
 // in when they run, so they should not differ in what they say.
@@ -991,6 +1025,9 @@ func checkActiveProvider(cfg config.Config) error {
 	name := cfg.Provider
 	if name == "" || name == "local" {
 		return nil
+	}
+	if why := pendingProvider(cfg, name); why != "" {
+		return errors.New(why)
 	}
 	l, ok := config.ResolveProvider(cfg, name)
 	if !ok {
@@ -5394,6 +5431,9 @@ func (a *app) providerList() []string {
 }
 
 func (a *app) setProvider(name string) []string {
+	if why := pendingProvider(a.cfg, name); why != "" {
+		return []string{why}
+	}
 	if name != "local" {
 		l, ok := config.ResolveProvider(a.cfg, name)
 		if !ok {
@@ -5447,6 +5487,9 @@ func (a *app) setProviderKey(name, token string) []string {
 	}
 	if strings.TrimSpace(token) == "" {
 		return []string{"usage: /ai key " + name + " <token>"}
+	}
+	if config.IsWorkspaceProvider(name) {
+		return []string{errWorkspaceKey(name).Error()}
 	}
 	if a.cfg.Providers == nil {
 		a.cfg.Providers = map[string]config.LLM{}

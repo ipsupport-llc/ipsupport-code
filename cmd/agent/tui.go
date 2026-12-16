@@ -3262,6 +3262,12 @@ func (m *tuiModel) renderEvent(e uiEvent) []string {
 	case "tool_call":
 		t, _ := e.fields["tool"].(string)
 		a, _ := e.fields["action"].(string)
+		risk, _ := e.fields["risk"].(string)
+		if t == "run" {
+			if c := paramStr(e.fields["params"], "command"); c != "" {
+				return m.runCallLines(a, c, e.fields["params"], risk)
+			}
+		}
 		detail := compactJSON(e.fields["params"])
 		if t == "file" { // the content shows below as a diff; just name the path here
 			if p := paramStr(e.fields["params"], "path"); p != "" {
@@ -3271,8 +3277,8 @@ func (m *tuiModel) renderEvent(e uiEvent) []string {
 		line := cToolCall.Render("  ⚙ "+t+" "+a) + cDim.Render(" "+detail)
 		// Only when the scorer had something to say. A number on every routine
 		// call is noise, and noise is how a risk signal gets tuned out.
-		if r, _ := e.fields["risk"].(string); r != "" {
-			line += cErr.Render("  ⚠ " + r)
+		if risk != "" {
+			line += cErr.Render("  ⚠ " + risk)
 		}
 		return []string{line}
 	case "observation":
@@ -3635,6 +3641,51 @@ func parseHunk(s string) (oldStart, newStart int) {
 	a, c = 0, 0
 	fmt.Sscanf(s, "@@ -%d +%d @@", &a, &c)
 	return a, c
+}
+
+// maxRunCallLines caps how many wrapped lines a shell command takes in the
+// history, so a heredoc the size of a file doesn't push everything else off.
+const maxRunCallLines = 40
+
+// runCallLines renders a run call with its command in full, as the shell gets
+// it: wrapped to the terminal, not clipped. Reported: a long Get-ChildItem path
+// was cut at 80 characters of JSON (backslashes doubled), and nothing could
+// show the rest, so what ran could not be checked.
+func (m *tuiModel) runCallLines(action, command string, params any, risk string) []string {
+	head := cToolCall.Render("  ⚙ run " + action)
+	if p, ok := params.(map[string]any); ok && len(p) > 1 {
+		rest := make(map[string]any, len(p)-1)
+		for k, v := range p {
+			if k != "command" {
+				rest[k] = v
+			}
+		}
+		head += cDim.Render(" " + compactJSON(rest))
+	}
+	if risk != "" {
+		head += cErr.Render("  ⚠ " + risk)
+	}
+	width := m.width
+	if width <= 0 {
+		width = 80
+	}
+	const indent = "    "
+	limit := max(width-len(indent), 20)
+	var body []string
+	// Hardwrap, not Wrap: word wrapping drops the space it breaks at, and the
+	// point here is to see exactly what ran.
+	for _, l := range strings.Split(strings.TrimRight(command, "\n"), "\n") {
+		body = append(body, strings.Split(ansi.Hardwrap(tabToSpaces(l), limit, true), "\n")...)
+	}
+	out := []string{head}
+	for i, l := range body {
+		if i == maxRunCallLines {
+			out = append(out, cDim.Render(fmt.Sprintf("%s… %d more lines", indent, len(body)-i)))
+			break
+		}
+		out = append(out, cDim.Render(indent+l))
+	}
+	return out
 }
 
 func compactJSON(v any) string {

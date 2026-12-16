@@ -110,3 +110,21 @@ func TestReconfigureRefusesAnUnapprovedWorkspaceProvider(t *testing.T) {
 		t.Error("the session switched to the unapproved provider")
 	}
 }
+
+// Reported in review: /ai add could take the name of a workspace provider still
+// waiting for approval, and the workspace's "provider" would then select the
+// user's own entry, key and all.
+func TestAddRefusesAPendingWorkspaceName(t *testing.T) {
+	setHome(t, t.TempDir())
+	a, cleanup, err := build(lanWorkspace(t), "", []string{"provider=local"}, false, bufio.NewReader(strings.NewReader("")), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if _, err := a.addProviderFields("lan", "http://192.0.2.50:1234/v1", "m", "sk-real"); err == nil || !strings.Contains(err.Error(), ".agent/config.json") {
+		t.Errorf("addProviderFields err = %v", err)
+	}
+	if data, _ := os.ReadFile(config.GlobalPath()); strings.Contains(string(data), "sk-real") {
+		t.Errorf("global file = %s", data)
+	}
+}

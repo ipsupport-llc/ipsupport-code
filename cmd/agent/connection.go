@@ -213,7 +213,7 @@ func (a *app) addProviderFields(name, rawURL, model, key string) (string, error)
 	if _, ok := config.ProviderTemplates[name]; ok {
 		return "", fmt.Errorf("%q is built in — select it as the provider, then set its key (and, for a proxy, its address) above", name)
 	}
-	if config.IsWorkspaceProvider(name) {
+	if _, pending := a.cfg.PendingProviders[name]; pending || config.IsWorkspaceProvider(name) {
 		return "", fmt.Errorf("%q is defined in this workspace's .agent/config.json — change it there, or add yours under another name", name)
 	}
 	u, err := parseBaseURL(rawURL)

@@ -3675,7 +3675,7 @@ func (m *tuiModel) runCallLines(action, command string, params any, risk string)
 	// Hardwrap, not Wrap: word wrapping drops the space it breaks at, and the
 	// point here is to see exactly what ran.
 	for _, l := range strings.Split(strings.TrimRight(command, "\n"), "\n") {
-		body = append(body, strings.Split(ansi.Hardwrap(tabToSpaces(l), limit, true), "\n")...)
+		body = append(body, strings.Split(ansi.Hardwrap(showControls(tabToSpaces(l)), limit, true), "\n")...)
 	}
 	out := []string{head}
 	for i, l := range body {
@@ -3686,6 +3686,25 @@ func (m *tuiModel) runCallLines(action, command string, params any, risk string)
 		out = append(out, cDim.Render(indent+l))
 	}
 	return out
+}
+
+// showControls spells out the characters a terminal would act on instead of
+// print: escape sequences, carriage returns, bidi overrides. The command comes
+// from the model, and printed raw it could redraw its own line, so the history
+// would show a command other than the one that ran.
+func showControls(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, "\\x%02x", r)
+		case (r >= 0x80 && r <= 0x9f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069):
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func compactJSON(v any) string {

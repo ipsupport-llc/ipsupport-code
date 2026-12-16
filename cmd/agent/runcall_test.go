@@ -57,3 +57,24 @@ func TestRunCallCapsHugeCommands(t *testing.T) {
 		t.Errorf("last line = %q, want it to count what's hidden", last)
 	}
 }
+
+// The command comes from the model: an escape sequence or a carriage return
+// printed raw could redraw the line, so the history would show a command other
+// than the one that ran. They are spelled out instead.
+func TestRunCallShowsControlCharacters(t *testing.T) {
+	cmd := "rm -rf ~/work\r\x1b[2Kls\u202e"
+	m := &tuiModel{width: 100}
+	lines := m.renderEvent(uiEvent{kind: "tool_call", fields: map[string]any{
+		"tool": "run", "action": "shell", "params": map[string]any{"command": cmd},
+	}})
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines: %q", len(lines), lines)
+	}
+	got := ansi.Strip(lines[1])
+	if strings.ContainsAny(got, "\r\x1b\u202e") {
+		t.Errorf("raw control characters reach the terminal: %q", got)
+	}
+	if want := `    rm -rf ~/work\x0d\x1b[2Kls\u202e`; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

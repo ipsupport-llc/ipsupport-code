@@ -1073,7 +1073,32 @@ Settings merge over safe defaults from two JSON files:
   file for everything EXCEPT the `llm` connection and `providers` — a workspace
   is a checkout you might not fully trust, so it can tighten or loosen what the
   agent may do, but it can't redirect your model endpoint or add a provider
-  preset while your real API key still gets sent wherever it points.
+  preset while your real API key still gets sent wherever it points. An `llm`
+  block there is ignored, with a note at startup.
+
+A project can bring its own endpoint as a provider **without a key**, say a
+keyless LM Studio on another machine:
+
+```json
+{
+  "provider": "lan",
+  "providers": {
+    "lan": {"base_url": "http://192.168.1.50:1234/v1", "model": "my-model", "type": "lmstudio", "context_window": 65536}
+  }
+}
+```
+
+- It can't set `api_key`, `api_key_cmd` or `api_key_ttl`, or take the name of a
+  built-in provider, `local`, or one in your global file. Such an entry is not
+  used, and a note at startup says why. No key can be set on it in a session
+  either (`/ai key`, the panel, `-override`): keys go on providers of your own.
+- Prompts and file contents go to its address, so the first start in a terminal
+  asks before using it. The answer is kept outside the checkout (in the
+  workspace's state directory) for that address; a changed `base_url` asks
+  again. Without a terminal nothing is asked and a run that selects it stops
+  with an error.
+- It is never written to the global file. Changes to it in a session (the
+  model, say) last that session.
 
 Edit either file from a script with the `config` subcommand — no interactive
 session needed:

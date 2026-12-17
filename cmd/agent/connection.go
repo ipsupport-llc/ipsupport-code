@@ -48,6 +48,11 @@ func (a *app) updateConnection(name string, edit func(*config.LLM)) error {
 	before, had := a.cfg.Providers[name]
 	p := before
 	edit(&p)
+	// Its address is the workspace's: a key set here would go there. Other
+	// changes last the session (SaveProviders leaves it out).
+	if config.IsWorkspaceProvider(name) && p.HasKey() {
+		return errWorkspaceKey(name)
+	}
 	a.cfg.Providers[name] = p
 	if err := config.SaveProviders(a.cfg.Provider, a.cfg.Providers); err != nil {
 		if had {
@@ -177,6 +182,11 @@ func (a *app) setContextWindowValue(raw string) (string, error) {
 }
 
 // validProviderName: a word a command can carry — no spaces, not "local".
+// errWorkspaceKey refuses a key on a provider the workspace file defined.
+func errWorkspaceKey(name string) error {
+	return fmt.Errorf("%s is defined in this workspace's .agent/config.json and can't carry a key — keys belong in %s, on a provider of your own", name, config.GlobalPath())
+}
+
 func validProviderName(name string) error {
 	if name == "" {
 		return fmt.Errorf("a name is required")
@@ -202,6 +212,9 @@ func (a *app) addProviderFields(name, rawURL, model, key string) (string, error)
 	}
 	if _, ok := config.ProviderTemplates[name]; ok {
 		return "", fmt.Errorf("%q is built in — select it as the provider, then set its key (and, for a proxy, its address) above", name)
+	}
+	if _, pending := a.cfg.PendingProviders[name]; pending || config.IsWorkspaceProvider(name) {
+		return "", fmt.Errorf("%q is defined in this workspace's .agent/config.json — change it there, or add yours under another name", name)
 	}
 	u, err := parseBaseURL(rawURL)
 	if err != nil {

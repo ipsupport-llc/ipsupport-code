@@ -170,7 +170,12 @@ func checkWireAPI(cfg Config) error {
 
 // CheckConnections is checkWireAPI for a config changed in memory: an
 // -override typo in wire_api or tool_style is refused like one in the file.
-func CheckConnections(cfg Config) error { return checkWireAPI(cfg) }
+func CheckConnections(cfg Config) error {
+	if err := checkWireAPI(cfg); err != nil {
+		return err
+	}
+	return checkWorkspaceKeys(cfg)
+}
 
 // clone copies l without sharing its slices.
 func (l LLM) clone() LLM {
@@ -361,6 +366,12 @@ type Config struct {
 	// answering in one word.
 	JudgeMaxOutputTokens int    `json:"judge_max_output_tokens,omitempty"`
 	Workspace            string `json:"-"` // resolved absolute workspace root
+	// PendingProviders are the providers the workspace file defines that the
+	// user has not approved yet (see workspace_providers.go): not in Providers,
+	// so nothing connects to them.
+	PendingProviders map[string]LLM `json:"-"`
+	// Notes are Load's warnings about the workspace file, for the user.
+	Notes []string `json:"-"`
 }
 
 // ProviderTemplates are built-in OpenAI-compatible providers: base URL (and a
@@ -680,7 +691,8 @@ func SaveLocalModel(name string, l LLM) error {
 // sets — the ones that win over the global file on every load. The panel says
 // so on those rows: a change saved globally there is undone at the next start.
 // The connection (llm, providers) and telemetry are not among them: Load pins
-// those to the global file whatever the workspace says.
+// those to the global file whatever the workspace says (a workspace's own
+// keyless providers are added beside them, never saved there).
 func WorkspaceKeys(workspace string) map[string]bool {
 	abs, err := filepath.Abs(workspace)
 	if err != nil {
@@ -884,7 +896,12 @@ func SaveAgents(agents map[string]AgentProfile) error {
 func SaveProviders(provider string, providers map[string]LLM) error {
 	saved := providers
 	provider, providers = runOnly.providers(provider, providers)
-	if err := mergeGlobalKeys(map[string]any{"provider": provider, "providers": providers}); err != nil {
+	provider, writeProvider, providers := withoutWorkspaceProviders(provider, providers)
+	kv := map[string]any{"providers": providers}
+	if writeProvider {
+		kv["provider"] = provider
+	}
+	if err := mergeGlobalKeys(kv); err != nil {
 		return err
 	}
 	runOnly.saved(saved) // only once it is on disk
@@ -1101,6 +1118,7 @@ func ApplyOverride(cfg *Config, dotted, raw string) error {
 	// walks), so restoring them from the pre-mutation cfg can never clobber
 	// a real override.
 	next.Workspace = cfg.Workspace
+	next.PendingProviders, next.Notes = cfg.PendingProviders, cfg.Notes
 	next.LLM.Extra = cfg.LLM.Extra
 	for name, p := range next.Providers {
 		if orig, ok := cfg.Providers[name]; ok {
@@ -1384,11 +1402,34 @@ func Load(workspace string) (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	if err := mergeFile(&cfg, filepath.Join(abs, ".agent", "config.json")); err != nil {
+	wsPath := filepath.Join(abs, ".agent", "config.json")
+	if err := mergeFile(&cfg, wsPath); err != nil {
 		return cfg, err
 	}
 	cfg.LLM, cfg.Providers, cfg.Telemetry = trustedLLM, trustedProviders, trustedTelemetry
 	cfg.RiskCheck = cfg.RiskCheck || trustedRiskCheck
+
+	// What the workspace may add to the connection: providers without a key,
+	// each used only once the user has approved its address.
+	ws, notes, err := workspaceConnection(wsPath, trustedProviders)
+	if err != nil {
+		return cfg, fmt.Errorf("%s: %w", wsPath, err)
+	}
+	cfg.Notes = notes
+	inUse := map[string]bool{}
+	approved := approvedProviders(abs)
+	for name, p := range ws {
+		if u, ok := approved[name]; ok && u == p.BaseURL {
+			cfg.Providers[name] = p
+			inUse[name] = true
+			continue
+		}
+		if cfg.PendingProviders == nil {
+			cfg.PendingProviders = map[string]LLM{}
+		}
+		cfg.PendingProviders[name] = p
+	}
+	setWorkspaceProviders(inUse)
 
 	cfg.Workspace = abs
 	cfg.Run.Deny = union(cfg.Run.Deny, runDenyFloor)

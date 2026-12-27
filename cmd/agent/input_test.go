@@ -212,3 +212,13 @@ func TestCtrlVWithoutAnImage(t *testing.T) {
 		t.Errorf("a failed clipboard read wasn't reported: %q", m.history)
 	}
 }
+
+// While a task runs, ctrl+v pastes an image into what is being typed for after it.
+func TestCtrlVWhileRunning(t *testing.T) {
+	stubClipboard(t, []byte("png bytes"), nil)
+	m, _ := runningTUI(t)
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlV})
+	if got := m.input.Value(); got != "[image #1]" || m.images[1] == "" {
+		t.Fatalf("input = %q, images = %v", got, m.images)
+	}
+}

@@ -44,6 +44,11 @@ func TestContextReportParts(t *testing.T) {
 	if n := strings.Count(all, "×"); n != 25 {
 		t.Errorf("grid marks %d cells past auto-compact, want 25", n)
 	}
+	// 30.6% of the window rounds to 31 cells.
+	g = buildContextReport("m", 100000, 30600, system, tools, hist, 75000).grid(func(_ lipgloss.Color, s string) string { return s })
+	if n := strings.Count(strings.Join(g, " "), "■"); n != 31 {
+		t.Errorf("grid has %d used cells for 30.6%%, want 31", n)
+	}
 }
 
 // An unknown window: no share, no grid, and a word on how to set it.

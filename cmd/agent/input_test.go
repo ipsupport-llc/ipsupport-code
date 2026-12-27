@@ -488,7 +488,7 @@ func TestPastedImagePathBecomesAMark(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		forms["escaped"] = strings.ReplaceAll(src, " ", "\\ ") + " "
 	} else {
-		delete(forms, "url") // a drive letter needs its own form
+		forms["url"] = "file:///" + strings.ReplaceAll(filepath.ToSlash(src), " ", "%20")
 	}
 	for name, text := range forms {
 		for _, running := range []bool{false, true} {
@@ -500,17 +500,13 @@ func TestPastedImagePathBecomesAMark(t *testing.T) {
 				m, _ = runningTUI(t)
 			}
 			_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text), Paste: true})
-			if cmd == nil {
-				t.Fatalf("%s: the paste wasn't taken as an image", name)
-			}
-			msg, ok := cmd().(imagePastedMsg)
-			if !ok {
-				t.Fatalf("%s: no imagePastedMsg", name)
-			}
 			os.Remove(src)
-			m.imagePasted(msg)
+			// The mark is in before the command runs: an Enter now carries it.
 			if m.input.Value() != "[image #1]" {
 				t.Fatalf("%s: input = %q", name, m.input.Value())
+			}
+			if cmd != nil {
+				cmd()
 			}
 			if data, err := os.ReadFile(m.images[1]); err != nil || string(data) != png {
 				t.Fatalf("%s: kept image = %q, %v", name, data, err)
@@ -532,5 +528,38 @@ func TestOtherPastesStayText(t *testing.T) {
 		if got := m.input.Value(); got != text || len(m.images) != 0 {
 			t.Errorf("pasted %q, input = %q", text, got)
 		}
+	}
+}
+
+// The text as it is comes first, and a Windows file:// URL loses the slash
+// before its drive.
+func TestPathForms(t *testing.T) {
+	for _, c := range []struct {
+		text    string
+		windows bool
+		want    []string
+	}{
+		{`/tmp/a\b.png`, false, []string{`/tmp/a\b.png`, "/tmp/ab.png"}},
+		{`C:\pics\a.png`, true, []string{`C:\pics\a.png`}},
+		{"file:///C:/my%20pics/a.png", true, []string{"file:///C:/my%20pics/a.png", "C:/my pics/a.png"}},
+		{"file:///tmp/a.png", false, []string{"file:///tmp/a.png", "/tmp/a.png"}},
+		{`"/tmp/a b.png"`, false, []string{`"/tmp/a b.png"`, "/tmp/a b.png"}},
+	} {
+		if got := pathForms(c.text, c.windows); !slices.Equal(got, c.want) {
+			t.Errorf("pathForms(%q, windows=%v) = %q, want %q", c.text, c.windows, got, c.want)
+		}
+	}
+}
+
+// Two images pasted quickly keep their order, whichever command ends first.
+func TestQuickImagePathsKeepOrder(t *testing.T) {
+	m := idleTUI(t)
+	for _, name := range []string{"a.png", "b.png"} {
+		p := filepath.Join(t.TempDir(), name)
+		os.WriteFile(p, []byte("\x89PNG\r\n\x1a\n"+name), 0o600)
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(p), Paste: true})
+	}
+	if got := m.input.Value(); got != "[image #1][image #2]" {
+		t.Fatalf("input = %q", got)
 	}
 }

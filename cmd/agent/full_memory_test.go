@@ -61,14 +61,33 @@ func TestFullMemorySurvivesAKill(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	full := start()
+	full.loadSession()
 	b := start()
 	b.loadSession()
 	h := b.ag.History()
 	if len(h) != 4 || len(h[1].ToolCalls) != 1 || h[2].Role != "tool" || !strings.Contains(h[2].Content, "42") {
 		t.Fatalf("restored %+v", h)
 	}
+	// Turned off, live or for the next start, the steps go.
+	b.cfg.Memory = ""
+	gen := b.ag.HistoryGen()
+	if err := b.wire(); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(b.ag.History()); n != 2 || b.ag.HistoryGen() == gen {
+		t.Errorf("after turning full memory off: %d messages, gen %d → %d", n, gen, b.ag.HistoryGen())
+	}
+	c := start()
+	c.cfg.Memory = ""
+	c.loadSession()
+	if n := len(c.ag.History()); n != 2 {
+		t.Errorf("a full session loaded without full memory: %d messages, want 2", n)
+	}
+
+	// Last: idleTUI moves the home directory.
 	m := idleTUI(t)
-	m.app = b
+	m.app = full
 	recap := stripAnsi(strings.Join(m.sessionRecap(), "\n"))
 	if !strings.Contains(recap, "what is 40+2") || !strings.Contains(recap, "stopped mid-task") {
 		t.Errorf("recap:\n%s", recap)

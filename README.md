@@ -1157,7 +1157,8 @@ finished step. Prompts grow accordingly, and a restored session has to be read i
 full by the server once, so this is for a fast one with a big context window. Near
 the window the session is folded into a recap at `compact_threshold` as usual. The
 session file then holds what the tools read and printed, and is readable by you
-only.
+only. Turning it off drops the steps from the session and keeps the questions and
+answers.
 
 Cross-task memory: once the context window fills past `compact_threshold`
 (default `0.75`), the session is folded into an LLM-written recap to free

@@ -124,3 +124,30 @@ func TestWholeTurnAnswersEveryCall(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+// With full memory off again only questions and answers stay, alternating.
+func TestPlainHistoryDropsTheSteps(t *testing.T) {
+	full := []llm.Message{
+		llm.User("q1"), writeCall("c1", "a.go"), llm.ToolResult("c1", "file", "ok"), llm.User(Note("keep going")), {Role: "assistant", Content: "a1", Record: "r1"},
+		llm.User("q2"), writeCall("c2", "b.go"), llm.ToolResult("c2", "file", "ok"), llm.User("a correction"), {Role: "assistant", Content: "a2"},
+	}
+	want := []llm.Message{llm.User("q1"), {Role: "assistant", Content: "a1", Record: "r1"}, llm.User("q2\n\na correction"), {Role: "assistant", Content: "a2"}}
+	if got := PlainHistory(full); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v", got)
+	}
+	if got := PlainHistory(want); !reflect.DeepEqual(got, want) {
+		t.Fatalf("a plain history changed: %+v", got)
+	}
+}
+
+// A run let go of can't change what it left behind.
+func TestDetachedRunSavesNoProgress(t *testing.T) {
+	a := New(&recorder{}, fileRegistry(t), nil, nil, "", 20)
+	a.SetFullHistory(true)
+	a.SetProgress(func([]llm.Message) { t.Error("a detached run wrote the session") })
+	a.Detach()
+	a.saveProgress([]llm.Message{llm.System("s"), llm.User("q")})
+	if a.progress != nil {
+		t.Error("a detached run left progress")
+	}
+}

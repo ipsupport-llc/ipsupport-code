@@ -3665,6 +3665,12 @@ func (a *app) wire() error {
 		priorGen = a.ag.HistoryGen()
 		priorTrim = a.ag.FrontTrimCount()
 	}
+	if a.cfg.Memory != "full" {
+		if plain := agent.PlainHistory(prior); len(plain) != len(prior) {
+			prior = plain
+			priorGen++ // another conversation: /rewind's checkpoints don't fit it
+		}
+	}
 	a.ag = agent.New(a.client, reg, a.kb, a.tracer, a.systemPrompt(), a.goalSteps())
 	// Carry historyGen forward too: a fresh Agent starts at 0, and without
 	// seeding every rebuild would land back at the same low gen, letting a
@@ -4012,6 +4018,9 @@ func (a *app) loadSession() {
 	h := trimToFirstUser(sf.History)
 	if dropped := len(sf.History) - len(h); dropped > 0 {
 		slog.Warn("session restored without messages that came before its first question", "dropped", dropped, "kept", len(h))
+	}
+	if a.cfg.Memory != "full" {
+		h = agent.PlainHistory(h)
 	}
 	a.ag.SetHistory(h)
 	a.restoreWorkdir(sf.Workdir)

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1267,6 +1268,10 @@ func (a *Agent) saveProgress(msgs []llm.Message) {
 	}
 	h := wholeTurn(msgs, closedMidTask, strings.TrimSpace(actionsDigest(msgs, a.reg)))
 	a.historyMu.Lock()
+	if a.detached.Load() { // meanwhile: KeepProgress has taken what there was
+		a.historyMu.Unlock()
+		return
+	}
 	a.progress = h
 	a.historyMu.Unlock()
 	if a.onProgress != nil {
@@ -1282,6 +1287,32 @@ func (a *Agent) KeepProgress() {
 	if a.progress != nil {
 		a.history, a.progress = a.progress, nil
 	}
+}
+
+// PlainHistory is h as the other memory modes keep it: questions and answers,
+// the steps between dropped. For a session that full memory wrote, once it is
+// off: those steps would be sent on, and counted as the next task's own.
+// h itself when it has no steps.
+func PlainHistory(h []llm.Message) []llm.Message {
+	step := func(m llm.Message) bool { return m.Role == "tool" || len(m.ToolCalls) > 0 }
+	if !slices.ContainsFunc(h, step) {
+		return h
+	}
+	var out []llm.Message
+	for _, m := range h {
+		if step(m) || (m.Role == "user" && strings.TrimSpace(StripNotes(m.Content)) == "") {
+			continue
+		}
+		// Joined with a neighbor of the same role, which dropping the steps
+		// between can leave: some chat templates insist they alternate.
+		if n := len(out); n > 0 && out[n-1].Role == m.Role {
+			out[n-1].Content += "\n\n" + m.Content
+			out[n-1].Record = strings.TrimSpace(out[n-1].Record + "\n" + m.Record)
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // wholeTurn is a run's messages as full memory keeps them: without the system

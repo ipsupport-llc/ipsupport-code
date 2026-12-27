@@ -2449,7 +2449,7 @@ func goalReturn(goal, missing string) string {
 // judge should be reasoning from — and the judge's own takes its place.
 func judgePrompt(criteria, goal, result string, convo []llm.Message) []llm.Message {
 	out := []llm.Message{llm.System(judgeSystemWith(criteria))}
-	for _, m := range convo {
+	for _, m := range llm.WithoutImages(convo) { // the judge may be another model, one that takes no images
 		if m.Role == "system" {
 			continue
 		}

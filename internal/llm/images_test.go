@@ -90,3 +90,46 @@ func TestUnreadableImageIsSaid(t *testing.T) {
 		}
 	}
 }
+
+// An image's base64 counts as a fixed guess in the prompt estimate, not as
+// text.
+func TestEstimatePromptCountsAnImageOnce(t *testing.T) {
+	text := []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
+	big := `{"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` +
+		strings.Repeat("A", 4<<20) + `"}}]}]}`
+	got := estimatePrompt([]byte(big))
+	if got > len(text)/4+imageTokenGuess+50 || got < imageTokenGuess {
+		t.Fatalf("estimate = %d tokens for a short text and one image, want about %d", got, imageTokenGuess+len(big)/4/(4<<20))
+	}
+	if got := estimatePrompt(text); got != len(text)/4 {
+		t.Fatalf("estimate without images = %d, want %d", got, len(text)/4)
+	}
+}
+
+// Images are never written into a saved session.
+func TestImagesAreNotSaved(t *testing.T) {
+	m := User("look")
+	m.Images = []string{"/home/me/private.png"}
+	b, _ := json.Marshal(m)
+	if strings.Contains(string(b), "private.png") {
+		t.Fatalf("saved message carries the image path: %s", b)
+	}
+	var back Message
+	json.Unmarshal([]byte(`{"Role":"user","Content":"x","Images":["/etc/secret.png"]}`), &back)
+	if len(back.Images) != 0 {
+		t.Fatalf("a session file named an image to send: %v", back.Images)
+	}
+}
+
+func TestWithoutImages(t *testing.T) {
+	m := User("look")
+	m.Images = []string{"/a.png", "/b.png"}
+	in := []Message{System("s"), m}
+	out := WithoutImages(in)
+	if len(out[1].Images) != 0 || !strings.Contains(out[1].Content, "[2 image(s) were attached here]") {
+		t.Fatalf("out = %+v", out[1])
+	}
+	if len(in[1].Images) != 2 {
+		t.Fatal("WithoutImages changed the messages it was given")
+	}
+}

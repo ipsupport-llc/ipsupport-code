@@ -60,3 +60,14 @@ func TestImageRefusedIsExplained(t *testing.T) {
 		t.Fatalf("err = %v, want no word about images when none was sent", err)
 	}
 }
+
+// The standalone judge may be another model: it gets no images.
+func TestJudgePromptDropsImages(t *testing.T) {
+	m := llm.User("what is on [image #1]?")
+	m.Images = []string{"/tmp/shot.png"}
+	for _, j := range judgePrompt("", "goal", "result", []llm.Message{llm.System("s"), m}) {
+		if len(j.Images) > 0 {
+			t.Fatalf("judge message carries images: %+v", j)
+		}
+	}
+}

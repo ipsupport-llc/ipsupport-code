@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -79,4 +80,49 @@ func (w wireMessage) MarshalJSON() ([]byte, error) {
 		plain
 		Content []map[string]any `json:"content"`
 	}{plain(w), w.parts})
+}
+
+// imageTokenGuess is what an image is taken to cost in the prompt estimate:
+// models scale an image down to a fixed budget, about this much.
+const imageTokenGuess = 1500
+
+// estimatePrompt is the ~4-bytes-a-token guess at a request body, an image's
+// base64 counted as imageTokenGuess rather than as text: a screenshot is
+// megabytes of base64 and would read as hundreds of thousands of tokens.
+func estimatePrompt(buf []byte) int {
+	n, images := len(buf), 0
+	rest := buf
+	for {
+		i := bytes.Index(rest, []byte(`"data:image/`))
+		if i < 0 {
+			break
+		}
+		rest = rest[i+1:]
+		j := bytes.IndexByte(rest, '"')
+		if j < 0 {
+			break
+		}
+		n -= j
+		images++
+		rest = rest[j+1:]
+	}
+	return n/4 + images*imageTokenGuess
+}
+
+// WithoutImages is msgs with each message's images replaced by a line saying
+// they were there, for a request that may go to a model that takes no images.
+func WithoutImages(msgs []Message) []Message {
+	out := msgs
+	for i, m := range msgs {
+		if len(m.Images) == 0 {
+			continue
+		}
+		if &out[0] == &msgs[0] {
+			out = append([]Message(nil), msgs...)
+		}
+		m.Content += fmt.Sprintf("\n[%d image(s) were attached here]", len(m.Images))
+		m.Images = nil
+		out[i] = m
+	}
+	return out
 }

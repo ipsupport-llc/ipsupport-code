@@ -74,9 +74,10 @@ type Message struct {
 	// actions it never took.
 	Record string
 	// Images are image files sent with a user message, read and encoded only
-	// when a request is built: the bytes stay out of the session, the trace
-	// and every size estimate.
-	Images []string `json:"Images,omitempty"`
+	// when a request is built, so the bytes stay out of the trace and every
+	// size estimate. Never saved: a session file is not trusted to name files
+	// for the program to upload.
+	Images []string `json:"-"`
 }
 
 // Chatter is the one-method abstraction over any chat model with tool calling.
@@ -855,7 +856,7 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 	// Estimate of the prompt we just sent (~4 bytes/token, this codebase's usual
 	// rough conversion — see e.g. the tool catalog budget) — the fallback below
 	// when a server never reports real usage numbers at all.
-	promptEstimate := len(buf) / 4
+	promptEstimate := estimatePrompt(buf)
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		start := time.Now()
 		var heard atomic.Bool // anything after the headers, data or keep-alive

@@ -50,6 +50,11 @@ func nearCommand(line string) string {
 			return c.name
 		}
 	}
+	for _, a := range commandAliases {
+		if oneEditApart(name, a) {
+			return a
+		}
+	}
 	return ""
 }
 

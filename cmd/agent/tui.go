@@ -704,6 +704,8 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case imagePastedMsg:
+		return m.imagePasted(msg)
 	case taskDoneMsg:
 		if msg.epoch != m.epoch {
 			// A force-detached (orphaned) run finally landed — the UI moved on to a
@@ -1191,8 +1193,10 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if k.String() == "ctrl+v" && m.pasteImage() {
-			return m, nil
+		if k.String() == "ctrl+v" {
+			if cmd := m.pasteImage(); cmd != nil {
+				return m, cmd
+			}
 		}
 		if m.inputTakes(k.String()) {
 			var cmd tea.Cmd
@@ -1230,11 +1234,11 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if line == "" {
 				return m, nil
 			}
-			m.recordInput(line)
 			if hint := m.typo.check(line); hint != "" {
 				m.push(cDim.Render("  " + hint))
-				return m, nil // the line stays in the input
+				return m, nil // the line stays in the input, and out of the history
 			}
+			m.recordInput(line)
 			m.input.SetValue("")
 			if isCommandLine(line) {
 				return m.commandWhileBusy(line)
@@ -1246,6 +1250,10 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// goal to finish is the opposite of what you meant. Without a goal,
 			// queueing is right: the task will end and yours is next.
 			if m.app.goalSnapshot().Text != "" {
+				if !m.steerable(line) {
+					m.input.SetValue(line) // keep the draft
+					return m, nil
+				}
 				m.addSteer(line)
 				m.push(cYou.Render("❯ ") + line)
 				m.push(cDim.Render("  ↪ steering the running task — it lands on its next turn (/goal off to queue instead)"))
@@ -1290,8 +1298,10 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	default: // idle
-		if k.String() == "ctrl+v" && m.pasteImage() {
-			return m, nil
+		if k.String() == "ctrl+v" {
+			if cmd := m.pasteImage(); cmd != nil {
+				return m, cmd
+			}
 		}
 		if m.inputTakes(k.String()) {
 			var cmd tea.Cmd
@@ -1307,11 +1317,11 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if line == "" {
 				return m, nil // empty Enter is a no-op (shell is `!` or /shell)
 			}
-			m.recordInput(line)
 			if hint := m.typo.check(line); hint != "" {
 				m.push(cDim.Render("  " + hint))
-				return m, nil // the line stays in the input
+				return m, nil // the line stays in the input, and out of the history
 			}
+			m.recordInput(line)
 			m.input.SetValue("")
 			return m.submit(line)
 		case "tab":
@@ -1394,50 +1404,80 @@ func (m *tuiModel) applyPendingMode() {
 	}
 }
 
-// takeTyped takes the queued messages that aren't commands, and what is in
-// the input, as one text — what ctrl+x sends.
-func (m *tuiModel) takeTyped() string {
-	var parts, keep []string
-	for _, q := range m.queued {
-		if isCommandLine(q) {
-			keep = append(keep, q)
-		} else {
-			parts = append(parts, q)
+// sendNow is ctrl+x ctrl+s: stop the running task and go on with what was
+// typed for after it — the queue as it stands, what is in the input last —
+// at once, in order, so a queued /command still applies before the text
+// that follows it.
+func (m *tuiModel) sendNow() (tea.Model, tea.Cmd) {
+	if s := strings.TrimSpace(m.input.Value()); s != "" {
+		if hint := m.typo.check(s); hint != "" {
+			m.push(cDim.Render("  " + hint))
+			return m, nil
 		}
-	}
-	if s := strings.TrimSpace(m.input.Value()); s != "" && !isCommandLine(s) {
 		m.recordInput(s)
-		parts = append(parts, s)
+		m.queued = append(m.queued, s)
 		m.input.SetValue("")
 	}
-	m.queued = keep
-	return strings.Join(parts, "\n\n")
-}
-
-// sendNow is ctrl+x ctrl+s: stop the running task and start on what was typed
-// for after it, at once.
-func (m *tuiModel) sendNow() (tea.Model, tea.Cmd) {
-	text := m.takeTyped()
-	if text == "" {
+	if len(m.queued) == 0 {
 		m.push(cDim.Render("  nothing typed to send — esc stops the task"))
 		return m, nil
 	}
-	m.queued = append([]string{text}, m.queued...)
 	m.syncViewport()
 	return m.cancelRun()
 }
 
-// steerNow is ctrl+x ctrl+x: what was typed for after the task goes into it
-// instead, on its next turn.
+// steerNow is ctrl+x ctrl+x: what was typed goes into the running task, on
+// its next turn. The queue goes too when it holds no /command; a queued
+// command means what follows it was written for after it, so then only the
+// input goes.
 func (m *tuiModel) steerNow() {
-	text := m.takeTyped()
+	input := strings.TrimSpace(m.input.Value())
+	if input != "" && isCommandLine(input) {
+		m.push(cDim.Render("  a command can't steer the task — Enter queues it"))
+		return
+	}
+	if input != "" {
+		if hint := m.typo.check(input); hint != "" {
+			m.push(cDim.Render("  " + hint))
+			return
+		}
+	}
+	takeQueue := !slices.ContainsFunc(m.queued, isCommandLine)
+	var parts []string
+	if takeQueue {
+		parts = append(parts, m.queued...)
+	}
+	if input != "" {
+		parts = append(parts, input)
+	}
+	text := strings.Join(parts, "\n\n")
 	if text == "" {
 		m.push(cDim.Render("  nothing typed to steer with"))
 		return
 	}
+	if !m.steerable(text) {
+		return
+	}
+	if takeQueue {
+		m.queued = nil
+	}
+	if input != "" {
+		m.recordInput(input)
+		m.input.SetValue("")
+	}
 	m.addSteer(text)
 	m.push(cYou.Render("❯ ") + text)
 	m.push(cDim.Render("  ↪ steering the running task — it lands on its next turn"))
+}
+
+// steerable says whether text can go as a steer note, and why not when it
+// can't: a note is text, so an image marked in it would never reach the model.
+func (m *tuiModel) steerable(text string) bool {
+	if len(m.imagesIn(text)) == 0 {
+		return true
+	}
+	m.push(cDim.Render("  an image can't go into a running task — ctrl+x ctrl+s stops it and sends this now"))
+	return false
 }
 
 // inputTakes reports whether a cursor key moves in the input rather than
@@ -1508,6 +1548,7 @@ func (m *tuiModel) cancelRun() (tea.Model, tea.Cmd) {
 // is near its limit — then anything queued. A task that finished behind a modal
 // gets the same through finalizeTaskDoneAway when the modal closes.
 func (m *tuiModel) afterTask() (tea.Model, tea.Cmd) {
+	m.chordX = false // a ctrl+x pressed as the task ended means nothing now
 	if m.planTask && !m.taskCancelled && len(m.queued) == 0 {
 		// A plan-mode task just proposed a plan — offer the accept→execute handshake.
 		m.planTask = false
@@ -1952,7 +1993,9 @@ func (m *tuiModel) runCommand(line string) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "/steer": // idle: the note is pinned and steers the next run you start
-		m.addSteer(rest)
+		if m.steerable(rest) {
+			m.addSteer(rest)
+		}
 		return m, nil
 	case "/btw": // idle: no running task — answer the side question right away
 		if q := strings.TrimSpace(rest); q != "" {
@@ -2117,7 +2160,9 @@ func (m *tuiModel) commandWhileBusy(line string) (tea.Model, tea.Cmd) {
 	case "/steer":
 		// Steer the LIVE task without stopping it: buffer the note for the model's
 		// next turn and pin it above the input — never into the scrolling log.
-		m.addSteer(rest)
+		if m.steerable(rest) {
+			m.addSteer(rest)
+		}
 		return m, nil
 	case "/btw":
 		// A quick SIDE question — the agent answers it in one no-tools turn between
@@ -2277,6 +2322,7 @@ func (m *tuiModel) startTask() (context.Context, context.CancelFunc) {
 	m.bridge.arm()                     // fresh abort signal so a previous cancel doesn't deny this task's approvals
 	m.planTask = m.app.planMode.Load() // remember so we can offer accept-plan when it finishes
 	m.taskCancelled = false
+	m.chordX = false
 	m.epoch = m.app.taskEpoch.Add(1) // this run's identity — a force-detach bumps it to orphan the run
 	tctx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
@@ -2323,11 +2369,11 @@ func (m *tuiModel) forceDetach() (tea.Model, tea.Cmd) {
 func (m *tuiModel) runTask(goal string) tea.Cmd {
 	tctx, cancel := m.startTask()
 	m.app.maybeRewireHistoryTool() // must run here, on this goroutine, before the task's own goroutine starts — see its doc
-	m.app.taskImages = m.imagesIn(goal)
+	images := m.imagesIn(goal)
 	ep := m.epoch // captured synchronously so a later force-detach can't shift it
 	return func() tea.Msg {
 		defer cancel()
-		tr, learn := m.app.runTaskStreaming(tctx, goal, ep)
+		tr, learn := m.app.runTaskWithImages(tctx, goal, images, ep)
 		return taskDoneMsg{epoch: ep, tr: tr, reflect: learn}
 	}
 }

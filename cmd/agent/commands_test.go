@@ -77,7 +77,8 @@ func TestNearCommand(t *testing.T) {
 		"/stauts":             "/status",
 		"/Model":              "/model",
 		"/hepl":               "/help",
-		"/model":              "", // a command, not a typo
+		"/qiut":               "/quit", // an alias
+		"/model":              "",      // a command, not a typo
 		"// note":             "",
 		"/usr/bin/env":        "",
 		"/xyzzy":              "",

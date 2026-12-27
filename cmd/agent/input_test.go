@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -36,8 +37,8 @@ func TestQueuedMessagesGoAsOneTask(t *testing.T) {
 	}
 }
 
-// ctrl+x ctrl+s stops the task and puts what was typed — queued and in the
-// input — first in line, as one message; queued commands keep their place.
+// ctrl+x ctrl+s stops the task and goes on with what was typed: the queue in
+// its order, the input last.
 func TestCtrlXCtrlSSendsNow(t *testing.T) {
 	m, cancelled := runningTUI(t)
 	m.queued = []string{"one", "/status", "two"}
@@ -47,7 +48,9 @@ func TestCtrlXCtrlSSendsNow(t *testing.T) {
 	if !*cancelled || !m.taskCancelled {
 		t.Fatal("the running task wasn't cancelled")
 	}
-	if want := []string{"one\n\ntwo\n\nthree", "/status"}; !slices.Equal(m.queued, want) {
+	// The queue keeps its order — /status still applies before "two" — and the
+	// input goes last; draining joins "two" and "three" into one task.
+	if want := []string{"one", "/status", "two", "three"}; !slices.Equal(m.queued, want) {
 		t.Fatalf("queue = %q, want %q", m.queued, want)
 	}
 	if m.input.Value() != "" {
@@ -58,7 +61,7 @@ func TestCtrlXCtrlSSendsNow(t *testing.T) {
 // ctrl+x ctrl+x sends what was typed into the running task instead.
 func TestCtrlXCtrlXSteers(t *testing.T) {
 	m, cancelled := runningTUI(t)
-	m.queued = []string{"one", "/status"}
+	m.queued = []string{"one"}
 	m.input.SetValue("two")
 	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
 	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
@@ -68,8 +71,65 @@ func TestCtrlXCtrlXSteers(t *testing.T) {
 	if want := []string{"one\n\ntwo"}; !slices.Equal(m.steer, want) {
 		t.Fatalf("steer = %q, want %q", m.steer, want)
 	}
-	if want := []string{"/status"}; !slices.Equal(m.queued, want) {
-		t.Fatalf("queue = %q, want %q", m.queued, want)
+	if len(m.queued) != 0 || m.input.Value() != "" {
+		t.Fatalf("queue = %q, input = %q, want both taken", m.queued, m.input.Value())
+	}
+}
+
+// With a /command queued, what follows it was written for after it: only
+// the input steers.
+func TestCtrlXCtrlXLeavesAQueueWithACommand(t *testing.T) {
+	m, _ := runningTUI(t)
+	m.queued = []string{"/manual", "one"}
+	m.input.SetValue("two")
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
+	if want := []string{"two"}; !slices.Equal(m.steer, want) {
+		t.Fatalf("steer = %q, want %q", m.steer, want)
+	}
+	if want := []string{"/manual", "one"}; !slices.Equal(m.queued, want) {
+		t.Fatalf("queue = %q, want it untouched", m.queued)
+	}
+}
+
+// A ctrl+x left hanging when a task ends doesn't carry into the next one.
+func TestCtrlXDoesNotOutliveTheTask(t *testing.T) {
+	m, _ := runningTUI(t)
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m.afterTask()
+	if m.chordX {
+		t.Fatal("ctrl+x still armed after the task ended")
+	}
+	m.chordX = true
+	m.startTask()
+	if m.chordX {
+		t.Fatal("ctrl+x still armed when the next task started")
+	}
+}
+
+// A held-back typo stays out of the prompt history, and ctrl+x checks it too.
+func TestTypoIsNotRecordedOrSent(t *testing.T) {
+	m := idleTUI(t)
+	m.input.SetValue("/ia key openai sk-secret")
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	for _, h := range m.app.promptHist {
+		if strings.Contains(h, "sk-secret") {
+			t.Fatalf("the held line went into the history: %q", h)
+		}
+	}
+	r, _ := runningTUI(t)
+	r.input.SetValue("/ia key openai sk-secret")
+	r.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
+	r.handleKey(tea.KeyMsg{Type: tea.KeyCtrlS})
+	if len(r.queued) != 0 || r.taskCancelled {
+		t.Fatalf("ctrl+x ctrl+s sent a held line: queue %q", r.queued)
+	}
+	r, _ = runningTUI(t) // a fresh guard: the same line twice is a deliberate send
+	r.input.SetValue("/ia key openai sk-secret")
+	r.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
+	r.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
+	if len(r.steer) != 0 {
+		t.Fatalf("ctrl+x ctrl+x steered with a held line: %q", r.steer)
 	}
 }
 
@@ -154,18 +214,33 @@ func TestBackslashEnterIsANewline(t *testing.T) {
 	}
 }
 
-// stubClipboard stands in for the system clipboard: img is what it holds
-// (nil for no image), err what reading it fails with.
+// stubClipboard stands in for the macOS clipboard: img is what it holds (nil
+// for no image), err what reading it fails with.
 func stubClipboard(t *testing.T, img []byte, err error) {
 	t.Helper()
-	old := clipboardImage
-	t.Cleanup(func() { clipboardImage = old })
+	old, oldOK := clipboardImage, imagePasteSupported
+	t.Cleanup(func() { clipboardImage, imagePasteSupported = old, oldOK })
+	imagePasteSupported = true
 	clipboardImage = func(dst string) (bool, error) {
 		if err != nil || img == nil {
 			return false, err
 		}
 		return true, os.WriteFile(dst, img, 0o600)
 	}
+}
+
+// ctrlV presses ctrl+v and lands the clipboard read the way the program does.
+func ctrlV(t *testing.T, m *tuiModel) {
+	t.Helper()
+	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlV})
+	if cmd == nil {
+		t.Fatal("ctrl+v started no clipboard read")
+	}
+	msg, ok := cmd().(imagePastedMsg)
+	if !ok {
+		t.Fatal("the clipboard read brought back no imagePastedMsg")
+	}
+	m.imagePasted(msg)
 }
 
 // ctrl+v with an image on the clipboard saves it and puts its mark where the
@@ -175,7 +250,7 @@ func TestCtrlVPastesAnImage(t *testing.T) {
 	m := idleTUI(t)
 	m.input.SetValue("what is on  ?")
 	m.input.SetCursor(len("what is on "))
-	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlV})
+	ctrlV(t, m)
 	if got := m.input.Value(); got != "what is on [image #1] ?" {
 		t.Fatalf("input = %q", got)
 	}
@@ -183,32 +258,44 @@ func TestCtrlVPastesAnImage(t *testing.T) {
 	if data, err := os.ReadFile(path); err != nil || string(data) != "png bytes" {
 		t.Fatalf("saved image %q: %q, %v", path, data, err)
 	}
-	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlV})
+	ctrlV(t, m)
 	if got := m.imagesIn("[image #2] and [image #1] and [image #1] and [image #9]"); !slices.Equal(got, []string{m.images[2], m.images[1]}) {
 		t.Fatalf("imagesIn = %q", got)
 	}
-	m.runTask("look at [image #2]")
-	if !slices.Equal(m.app.taskImages, []string{m.images[2]}) {
-		t.Fatalf("task images = %q", m.app.taskImages)
+}
+
+// Numbers go on from the images kept from earlier runs, so an old prompt's
+// mark can't name a new image.
+func TestImageNumbersGoOn(t *testing.T) {
+	stubClipboard(t, []byte("png bytes"), nil)
+	m := idleTUI(t)
+	dir := m.app.statePath("images")
+	os.MkdirAll(dir, 0o700)
+	os.WriteFile(filepath.Join(dir, "41.png"), []byte("old"), 0o600)
+	ctrlV(t, m)
+	if got := m.input.Value(); got != "[image #42]" {
+		t.Fatalf("input = %q, want the number after the kept 41", got)
 	}
 }
 
-// Without an image, or off macOS, ctrl+v is the input's text paste as before;
-// a clipboard that can't be read says so.
+// Off macOS ctrl+v is the input's own text paste; with no image on the
+// clipboard it falls back to that; a clipboard that can't be read says so.
 func TestCtrlVWithoutAnImage(t *testing.T) {
-	for _, err := range []error{nil, errNoImagePaste} {
-		stubClipboard(t, nil, err)
-		m := idleTUI(t)
-		if m.pasteImage() {
-			t.Errorf("err=%v: pasteImage took the key with no image to paste", err)
-		}
-		if len(m.images) != 0 {
-			t.Errorf("err=%v: images = %v", err, m.images)
-		}
+	stubClipboard(t, nil, nil)
+	imagePasteSupported = false
+	m := idleTUI(t)
+	if m.pasteImage() != nil {
+		t.Fatal("ctrl+v read the clipboard for an image off macOS")
+	}
+	imagePasteSupported = true
+	ctrlV(t, m)
+	if len(m.images) != 0 || strings.Contains(strings.Join(m.history, "\n"), "can't paste") {
+		t.Fatalf("no image on the clipboard: images = %v, log %q", m.images, m.history)
 	}
 	stubClipboard(t, nil, errors.New("osascript: boom"))
-	m := idleTUI(t)
-	if !m.pasteImage() || !strings.Contains(strings.Join(m.history, "\n"), "can't paste the image") {
+	m = idleTUI(t)
+	ctrlV(t, m)
+	if !strings.Contains(strings.Join(m.history, "\n"), "can't paste the image") {
 		t.Errorf("a failed clipboard read wasn't reported: %q", m.history)
 	}
 }
@@ -217,8 +304,20 @@ func TestCtrlVWithoutAnImage(t *testing.T) {
 func TestCtrlVWhileRunning(t *testing.T) {
 	stubClipboard(t, []byte("png bytes"), nil)
 	m, _ := runningTUI(t)
-	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlV})
+	ctrlV(t, m)
 	if got := m.input.Value(); got != "[image #1]" || m.images[1] == "" {
 		t.Fatalf("input = %q, images = %v", got, m.images)
+	}
+}
+
+// A steer note is text: one marking an image is refused and the draft kept.
+func TestImageCannotSteer(t *testing.T) {
+	stubClipboard(t, []byte("png bytes"), nil)
+	m, _ := runningTUI(t)
+	ctrlV(t, m)
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
+	if len(m.steer) != 0 || m.input.Value() != "[image #1]" {
+		t.Fatalf("steer = %q, input = %q — want refused, draft kept", m.steer, m.input.Value())
 	}
 }

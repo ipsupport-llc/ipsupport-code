@@ -689,9 +689,6 @@ type app struct {
 	reader    *bufio.Reader
 	stdin     *stdinOwner // the sole owner of reader's actual reads (see stdinOwner)
 	typo      typoGuard   // the REPL's: holds back a mistyped /command once
-	// taskImages go with the next runTaskStreaming's message: set on the UI
-	// goroutine before the task's goroutine starts, taken by it.
-	taskImages []string
 
 	fileTracer trace.Tracer  // JSONL dataset
 	uiTracer   trace.Tracer  // live TUI (nil in plain mode)
@@ -5055,6 +5052,12 @@ func (a *app) runOne(ctx context.Context, goal string) error {
 // answer was already on screen. The caller decides where the pass runs: /loop
 // inline (the UI stays busy anyway), the TUI on its own goroutine.
 func (a *app) runTaskStreaming(ctx context.Context, goal string, epoch int64) (agent.Transcript, bool) {
+	return a.runTaskWithImages(ctx, goal, nil, epoch)
+}
+
+// runTaskWithImages is runTaskStreaming with image files sent along with the
+// task's message.
+func (a *app) runTaskWithImages(ctx context.Context, goal string, images []string, epoch int64) (agent.Transcript, bool) {
 	if a.budgetExceeded() {
 		a.emit("error", map[string]any{"text": a.budgetMsg()})
 		return agent.Transcript{}, false
@@ -5073,8 +5076,7 @@ func (a *app) runTaskStreaming(ctx context.Context, goal string, epoch int64) (a
 	a.ag.SetGoalGap(a.goalSnapshot().Missing)              // what the last attempt was found to be missing — see SetGoalGap
 	a.ag.SetPendingQuestion(a.goalSnapshot().Asked)        // the question it stopped on: this run's message answers it
 	a.ag.SetPriorGoalProgress(a.goalSnapshot().Progressed) // credit an earlier attempt's real progress on a resume that stumbles again
-	a.ag.SetImages(a.taskImages)
-	a.taskImages = nil
+	a.ag.SetImages(images)
 	waitSnapshot := a.approvalWaitNS.Load()
 	start := time.Now()
 	tr, err := a.ag.Run(ctx, goal)

@@ -448,7 +448,7 @@ func bannerLines(name, ver, provider, model, cwd string, window int, accent lipg
 		Padding(0, 2).
 		Render(body)
 	tip := cDim.Render(`type a task — e.g. "explain what main.go does" — or /help for commands`)
-	keys := cDim.Render("Tab complete · ctrl+r history · alt+enter newline · ctrl+u clear · ctrl+g redraw · ctrl+c quit · shift+tab auto/plan/manual")
+	keys := cDim.Render("Tab complete · ctrl+r history · alt+enter or \\ enter newline · ctrl+u clear · ctrl+g redraw · ctrl+c quit · shift+tab auto/plan/manual")
 	return append(strings.Split(box, "\n"), "", tip, keys)
 }
 
@@ -1189,6 +1189,11 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		if m.inputTakes(k.String()) {
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(k)
+			return m, cmd
+		}
 		switch k.String() {
 		case "ctrl+x":
 			m.chordX = true
@@ -1213,6 +1218,9 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc":
 			return m.cancelRun()
 		case "enter":
+			if m.backslashNewline() {
+				return m, nil
+			}
 			line := strings.TrimSpace(m.input.Value())
 			if line == "" {
 				return m, nil
@@ -1277,8 +1285,16 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	default: // idle
+		if m.inputTakes(k.String()) {
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(k)
+			return m, cmd
+		}
 		switch k.String() {
 		case "enter":
+			if m.backslashNewline() {
+				return m, nil
+			}
 			line := strings.TrimSpace(m.input.Value())
 			if line == "" {
 				return m, nil // empty Enter is a no-op (shell is `!` or /shell)
@@ -1414,6 +1430,34 @@ func (m *tuiModel) steerNow() {
 	m.addSteer(text)
 	m.push(cYou.Render("❯ ") + text)
 	m.push(cDim.Render("  ↪ steering the running task — it lands on its next turn"))
+}
+
+// inputTakes reports whether a cursor key moves in the input rather than
+// scrolling the log or recalling history: Home and End whenever there is text,
+// ↑ and ↓ inside text of several lines until the cursor is on its first or
+// last line.
+func (m *tuiModel) inputTakes(key string) bool {
+	switch key {
+	case "home", "end":
+		return m.input.Value() != ""
+	case "up":
+		return m.input.LineCount() > 1 && m.input.Line() > 0
+	case "down":
+		return m.input.LineCount() > 1 && m.input.Line() < m.input.LineCount()-1
+	}
+	return false
+}
+
+// backslashNewline turns a backslash at the end of the input into a new line when
+// Enter is pressed — a newline that needs no terminal setup, where alt+enter
+// needs Option set to act as Meta.
+func (m *tuiModel) backslashNewline() bool {
+	v := m.input.Value()
+	if !strings.HasSuffix(v, "\\") {
+		return false
+	}
+	m.input.SetValue(strings.TrimSuffix(v, "\\") + "\n")
+	return true
 }
 
 // cancelRun is esc while a task runs: cancel it, and force-detach when an
@@ -2818,7 +2862,7 @@ var keyHelp = [][2]string{
 	{"↑ / ↓", "recall & edit previous messages; ↑ also opens a pending approval / the last queued line"},
 	{"ctrl+r", "reverse-search the prompt history (type to narrow · ctrl+r older · enter use)"},
 	{"y / n / a", "on an approval: approve · deny · allow all of that kind this session"},
-	{"alt+enter", "newline in the input (also ctrl+j)"},
+	{"alt+enter", "newline in the input (also ctrl+j, or end the line with \\ and press Enter)"},
 	{"Tab", "complete a /command · a /cd dir · an @file path · or accept the NEXT suggestion"},
 	{"shift+tab", "toggle plan ⇄ auto (mid-task: applies on the next task)"},
 	{"!cmd  ·  !", "run one shell command · bare ! drops to a shell"},

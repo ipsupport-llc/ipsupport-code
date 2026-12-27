@@ -689,6 +689,9 @@ type app struct {
 	reader    *bufio.Reader
 	stdin     *stdinOwner // the sole owner of reader's actual reads (see stdinOwner)
 	typo      typoGuard   // the REPL's: holds back a mistyped /command once
+	// taskImages go with the next runTaskStreaming's message: set on the UI
+	// goroutine before the task's goroutine starts, taken by it.
+	taskImages []string
 
 	fileTracer trace.Tracer  // JSONL dataset
 	uiTracer   trace.Tracer  // live TUI (nil in plain mode)
@@ -5070,6 +5073,8 @@ func (a *app) runTaskStreaming(ctx context.Context, goal string, epoch int64) (a
 	a.ag.SetGoalGap(a.goalSnapshot().Missing)              // what the last attempt was found to be missing — see SetGoalGap
 	a.ag.SetPendingQuestion(a.goalSnapshot().Asked)        // the question it stopped on: this run's message answers it
 	a.ag.SetPriorGoalProgress(a.goalSnapshot().Progressed) // credit an earlier attempt's real progress on a resume that stumbles again
+	a.ag.SetImages(a.taskImages)
+	a.taskImages = nil
 	waitSnapshot := a.approvalWaitNS.Load()
 	start := time.Now()
 	tr, err := a.ag.Run(ctx, goal)

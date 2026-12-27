@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/charmbracelet/bubbles/textarea"
@@ -148,5 +151,64 @@ func TestBackslashEnterIsANewline(t *testing.T) {
 	}
 	if m.state != stIdle {
 		t.Fatalf("Enter after a backslash sent the message (state %v)", m.state)
+	}
+}
+
+// stubClipboard stands in for the system clipboard: img is what it holds
+// (nil for no image), err what reading it fails with.
+func stubClipboard(t *testing.T, img []byte, err error) {
+	t.Helper()
+	old := clipboardImage
+	t.Cleanup(func() { clipboardImage = old })
+	clipboardImage = func(dst string) (bool, error) {
+		if err != nil || img == nil {
+			return false, err
+		}
+		return true, os.WriteFile(dst, img, 0o600)
+	}
+}
+
+// ctrl+v with an image on the clipboard saves it and puts its mark where the
+// cursor is; the task carrying the mark sends the image.
+func TestCtrlVPastesAnImage(t *testing.T) {
+	stubClipboard(t, []byte("png bytes"), nil)
+	m := idleTUI(t)
+	m.input.SetValue("what is on  ?")
+	m.input.SetCursor(len("what is on "))
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlV})
+	if got := m.input.Value(); got != "what is on [image #1] ?" {
+		t.Fatalf("input = %q", got)
+	}
+	path := m.images[1]
+	if data, err := os.ReadFile(path); err != nil || string(data) != "png bytes" {
+		t.Fatalf("saved image %q: %q, %v", path, data, err)
+	}
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlV})
+	if got := m.imagesIn("[image #2] and [image #1] and [image #1] and [image #9]"); !slices.Equal(got, []string{m.images[2], m.images[1]}) {
+		t.Fatalf("imagesIn = %q", got)
+	}
+	m.runTask("look at [image #2]")
+	if !slices.Equal(m.app.taskImages, []string{m.images[2]}) {
+		t.Fatalf("task images = %q", m.app.taskImages)
+	}
+}
+
+// Without an image, or off macOS, ctrl+v is the input's text paste as before;
+// a clipboard that can't be read says so.
+func TestCtrlVWithoutAnImage(t *testing.T) {
+	for _, err := range []error{nil, errNoImagePaste} {
+		stubClipboard(t, nil, err)
+		m := idleTUI(t)
+		if m.pasteImage() {
+			t.Errorf("err=%v: pasteImage took the key with no image to paste", err)
+		}
+		if len(m.images) != 0 {
+			t.Errorf("err=%v: images = %v", err, m.images)
+		}
+	}
+	stubClipboard(t, nil, errors.New("osascript: boom"))
+	m := idleTUI(t)
+	if !m.pasteImage() || !strings.Contains(strings.Join(m.history, "\n"), "can't paste the image") {
+		t.Errorf("a failed clipboard read wasn't reported: %q", m.history)
 	}
 }

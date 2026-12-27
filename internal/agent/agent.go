@@ -199,6 +199,8 @@ type Agent struct {
 	// pendingQuestion is what the last run on this goal stopped to ask the user
 	// (Transcript.Asked) — see SetPendingQuestion.
 	pendingQuestion string
+	// images go with the next run's message, once (see SetImages).
+	images []string
 
 	// goalText is the STANDING goal's own text — what the judge accepts against
 	// and what a re-feed puts back in front of the model. Empty means "whatever
@@ -426,6 +428,11 @@ func (a *Agent) SetGoalGap(text string) { a.goalGap = strings.TrimSpace(text) }
 // it carries the goal on and is judged like the goal itself, even when the model
 // just acknowledges it in prose. Empty clears.
 func (a *Agent) SetPendingQuestion(q string) { a.pendingQuestion = strings.TrimSpace(q) }
+
+// SetImages attaches image files to the next run's message. They go with
+// that message for the whole run and are not kept in the session: the memory
+// of the task keeps its text, so a later task never resends them.
+func (a *Agent) SetImages(paths []string) { a.images = paths }
 
 // SetGoalText sets the standing goal's own text as the acceptance target,
 // independent of what any one run was asked to do.
@@ -1458,7 +1465,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 	// the history keeps: the next task's prompt has to repeat this message byte
 	// for byte, or the server's cached prefix ends right here.
 	sent := a.turnNote(hist) + goal
-	msgs = append(msgs, llm.User(sent))
+	user := llm.User(sent)
+	user.Images, a.images = a.images, nil
+	msgs = append(msgs, user)
 	tools := a.reg.OpenAITools()
 	slog.Debug("run start", a.debugArgs("goal", clip(goal, 120), "tools", toolNames(tools), "plan_mode", a.planMode.Load())...)
 	// Reported live: no single log line said how/why a run ended — reading it
@@ -1621,6 +1630,9 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			tr.PromptTokens = promptTokens
 			if llm.IsDegenerateOutput(err) {
 				tr.Partial = assistant.Content
+			}
+			if len(user.Images) > 0 && strings.Contains(err.Error(), "llm http 400") {
+				return tr, fmt.Errorf("llm chat (step %d): %w — the message carried an image, which this model may not take", step+1, err)
 			}
 			return tr, fmt.Errorf("llm chat (step %d): %w", step+1, err)
 		}

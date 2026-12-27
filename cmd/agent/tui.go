@@ -80,19 +80,21 @@ type tuiModel struct {
 	// strings.Builder (not a plain string) specifically so appending a new
 	// line in push() is amortized O(1) instead of reallocating+copying the
 	// WHOLE accumulated log on every "+=" (strings are immutable in Go).
-	queued        []string  // pending user messages (tasks + /commands), drained in order
-	steer         []string  // /btw asides for the current run — pinned above the input, not in scrollback; cleared when the task ends
-	histIdx       int       // recall cursor into app.promptHist; == len means "not browsing"
-	histDraft     string    // in-progress input saved when history browsing begins
-	pendingMode   *mode     // the last mode chosen via shift+tab mid-task — the base the next press cycles from; what applies is app.queuedMode
-	taskDoneAway  bool      // a task finished while a modal panel was open over it; finalize on panel close
-	planTask      bool      // the running task started in plan mode → offer accept-plan when it finishes
-	taskCancelled bool      // the running task was cancelled by esc → don't offer accept-plan
-	typo          typoGuard // holds back a mistyped /command once
-	chordX        bool      // ctrl+x was pressed while a task runs; the next key says what to do
-	epoch         int64     // current run's epoch (mirrors app.taskEpoch) — stale taskDoneMsgs are ignored
-	searchQuery   string    // Ctrl+R reverse-search query (stHistSearch)
-	searchIdx     int       // index into app.promptHist of the current match; -1 = none
+	queued        []string       // pending user messages (tasks + /commands), drained in order
+	steer         []string       // /btw asides for the current run — pinned above the input, not in scrollback; cleared when the task ends
+	histIdx       int            // recall cursor into app.promptHist; == len means "not browsing"
+	histDraft     string         // in-progress input saved when history browsing begins
+	pendingMode   *mode          // the last mode chosen via shift+tab mid-task — the base the next press cycles from; what applies is app.queuedMode
+	taskDoneAway  bool           // a task finished while a modal panel was open over it; finalize on panel close
+	planTask      bool           // the running task started in plan mode → offer accept-plan when it finishes
+	taskCancelled bool           // the running task was cancelled by esc → don't offer accept-plan
+	typo          typoGuard      // holds back a mistyped /command once
+	chordX        bool           // ctrl+x was pressed while a task runs; the next key says what to do
+	images        map[int]string // pasted images by their [image #N] number (see pasteImage)
+	imageN        int            // the last [image #N] number given out
+	epoch         int64          // current run's epoch (mirrors app.taskEpoch) — stale taskDoneMsgs are ignored
+	searchQuery   string         // Ctrl+R reverse-search query (stHistSearch)
+	searchIdx     int            // index into app.promptHist of the current match; -1 = none
 	pending       *approvalReq
 	preApprove    uiState         // state being interrupted when stApprove was entered — stRunning normally, or stIdle when a background job's approval is answered via ↑ while idle; restored when the approval is resolved
 	approveChoice bool            // selected Yes(true)/No(false) while answering an approval
@@ -1189,6 +1191,9 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		if k.String() == "ctrl+v" && m.pasteImage() {
+			return m, nil
+		}
 		if m.inputTakes(k.String()) {
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(k)
@@ -1285,6 +1290,9 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	default: // idle
+		if k.String() == "ctrl+v" && m.pasteImage() {
+			return m, nil
+		}
 		if m.inputTakes(k.String()) {
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(k)
@@ -2315,7 +2323,8 @@ func (m *tuiModel) forceDetach() (tea.Model, tea.Cmd) {
 func (m *tuiModel) runTask(goal string) tea.Cmd {
 	tctx, cancel := m.startTask()
 	m.app.maybeRewireHistoryTool() // must run here, on this goroutine, before the task's own goroutine starts — see its doc
-	ep := m.epoch                  // captured synchronously so a later force-detach can't shift it
+	m.app.taskImages = m.imagesIn(goal)
+	ep := m.epoch // captured synchronously so a later force-detach can't shift it
 	return func() tea.Msg {
 		defer cancel()
 		tr, learn := m.app.runTaskStreaming(tctx, goal, ep)
@@ -2873,6 +2882,7 @@ var keyHelp = [][2]string{
 	{"ctrl+u", "clear the input · ctrl+l clear the screen · PgUp/PgDn scroll the log"},
 	{"esc", "cancel the running task, or back out of a panel"},
 	{"ctrl+t", "while a task runs: toggle a live view of the model's reasoning/thinking text"},
+	{"ctrl+v", "paste a screenshot from the clipboard as [image #N] — sent with the message (macOS; text pastes as before)"},
 	{"ctrl+x ctrl+s", "while a task runs: stop it and send what you typed (queued + input) at once"},
 	{"ctrl+x ctrl+x", "while a task runs: send what you typed into it — it lands on its next turn"},
 	{"ctrl+c", "quit"},

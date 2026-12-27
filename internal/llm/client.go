@@ -73,6 +73,10 @@ type Message struct {
 	// that saw such a list in its past answers began writing one itself, for
 	// actions it never took.
 	Record string
+	// Images are image files sent with a user message, read and encoded only
+	// when a request is built: the bytes stay out of the session, the trace
+	// and every size estimate.
+	Images []string `json:"Images,omitempty"`
 }
 
 // Chatter is the one-method abstraction over any chat model with tool calling.
@@ -472,6 +476,9 @@ type wireMessage struct {
 	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
 	Name       string         `json:"name,omitempty"`
+	// parts replaces Content with content parts when the message carries
+	// images (see MarshalJSON).
+	parts []map[string]any
 }
 
 // Chat sends the conversation (and tool catalog) and returns the model's reply.
@@ -1407,6 +1414,9 @@ func (c *OpenAIClient) Context() int {
 
 func toWire(m Message) wireMessage {
 	w := wireMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID, Name: m.Name}
+	if len(m.Images) > 0 {
+		w.parts = chatParts(m)
+	}
 	for _, tc := range m.ToolCalls {
 		var wtc wireToolCall
 		wtc.ID = tc.ID

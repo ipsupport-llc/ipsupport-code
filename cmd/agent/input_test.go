@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/charmbracelet/bubbles/textarea"
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/ipsupport-llc/ipsupport-code/internal/llm"
 )
 
 func runningTUI(t *testing.T) (*tuiModel, *bool) {
@@ -50,8 +53,8 @@ func TestCtrlXCtrlSSendsNow(t *testing.T) {
 		t.Fatal("the running task wasn't cancelled")
 	}
 	// The queue keeps its order — /status still applies before "two" — and the
-	// input goes last; draining joins "two" and "three" into one task.
-	if want := []string{"one", "/status", "two", "three"}; !slices.Equal(m.queued, want) {
+	// input joins the message before it.
+	if want := []string{"one", "/status", "two\n\nthree"}; !slices.Equal(m.queued, want) {
 		t.Fatalf("queue = %q, want %q", m.queued, want)
 	}
 	if m.input.Value() != "" {
@@ -385,5 +388,53 @@ func TestREPLTypoIsNotRecorded(t *testing.T) {
 		if strings.Contains(h, "sk-secret") {
 			t.Fatalf("the held line went into the history: %q", h)
 		}
+	}
+}
+
+// A message typed right after another while a task runs joins it in the
+// queue, and shows as one entry; a /command stays on its own.
+func TestQueuedMessagesJoinAsTyped(t *testing.T) {
+	m, _ := runningTUI(t)
+	for _, line := range []string{"ну или нет", "или да", "/compact", "и ещё"} {
+		m.input.SetValue(line)
+		m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	}
+	if want := []string{"ну или нет\n\nили да", "/compact", "и ещё"}; !slices.Equal(m.queued, want) {
+		t.Fatalf("queue = %q, want %q", m.queued, want)
+	}
+}
+
+// A restored session shows each message whole: the end of a long answer and
+// every line of a long message are on screen.
+func TestRecapShowsWholeMessages(t *testing.T) {
+	m := idleTUI(t)
+	var answer []string
+	for i := 1; i <= 30; i++ {
+		answer = append(answer, fmt.Sprintf("line %d of the answer", i))
+	}
+	m.app.ag.SetHistory([]llm.Message{
+		llm.User("first line of the ask\nsecond line of the ask\n" + strings.Repeat("x", 300) + " tail of the ask"),
+		{Role: "assistant", Content: strings.Join(answer, "\n\n")},
+	})
+	joined := stripAnsi(strings.Join(m.sessionRecap(), "\n"))
+	for _, want := range []string{"second line of the ask", "tail of the ask", "line 30 of the answer"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("recap lacks %q:\n%s", want, joined)
+		}
+	}
+}
+
+// Each queue entry takes one row on screen, a joined one included: the space
+// kept for the queue counts entries.
+func TestQueueEntryIsOneRow(t *testing.T) {
+	m, _ := runningTUI(t)
+	m.queued = []string{"first\n\nsecond", "line one\nline two"}
+	for _, row := range m.queuedView() {
+		if strings.Contains(row, "\n") {
+			t.Fatalf("a queue row spans lines: %q", row)
+		}
+	}
+	if got := stripAnsi(strings.Join(m.queuedView(), "|")); !strings.Contains(got, "first ⏎ second") {
+		t.Fatalf("queue view = %q, want the join shown", got)
 	}
 }

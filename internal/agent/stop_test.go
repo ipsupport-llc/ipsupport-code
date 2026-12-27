@@ -103,3 +103,24 @@ func fileRegistry(t *testing.T) *tool.Registry {
 	}
 	return tool.NewRegistry(tool.NewFile(pol, nil, nil))
 }
+
+// Only a change that went through is named: a failed edit changed nothing.
+func TestStopNoteNamesOnlyChangesThatWent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	fake := &stopAfter{cancel: cancel, replies: []llm.Message{
+		toolCallReply("c1", "file", `{"action":"write","params":{"path":"done.go","content":"package main"}}`),
+		toolCallReply("c2", "file", `{"action":"edit","params":{"path":"done.go","find":"not there","replace":"x"}}`),
+		toolCallReply("c3", "file", `{"action":"edit","params":{"path":"missing.go","find":"a","replace":"b"}}`),
+		toolCallReply("c4", "file", `{"path":"noaction.go","content":"x"}`),
+	}}
+	a := New(fake, fileRegistry(t), nil, nil, "", 20)
+	tr, _ := a.Run(ctx, "change things")
+	if !strings.Contains(tr.Final, "files changed: done.go.") {
+		t.Fatalf("stop note = %q, want only done.go named", tr.Final)
+	}
+	for _, f := range []string{"missing.go", "noaction.go"} {
+		if strings.Contains(tr.Final, f) {
+			t.Errorf("stop note names %s, which a failed call never changed: %q", f, tr.Final)
+		}
+	}
+}

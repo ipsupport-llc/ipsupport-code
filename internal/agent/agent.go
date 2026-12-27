@@ -1161,7 +1161,7 @@ func stopNote(msgs []llm.Message, cancelled bool, err error, reg *tool.Registry)
 		did = did[len(did)-8:]
 	}
 	note := "(" + reason + ". Work so far used: " + strings.Join(did, ", ")
-	if files := changedFiles(msgs, reg); len(files) > 0 {
+	if files := changedFiles(msgs, reg, true); len(files) > 0 {
 		if len(files) > maxStopFiles {
 			files = append(files[:maxStopFiles:maxStopFiles], fmt.Sprintf("%d more", len(files)-maxStopFiles))
 		}
@@ -1294,22 +1294,28 @@ func steersDigest(msgs []llm.Message) string {
 // digest names what ran rather than what the model typed.
 // changedFiles is the files the run's tool calls wrote or edited, in the
 // order first touched — not reads, and not a write plan or read-only mode
-// refused.
-func changedFiles(msgs []llm.Message, reg *tool.Registry) []string {
+// refused. With done, only calls whose result came back without an error: a
+// failed edit didn't change the file, and saying it did would have the next
+// task build on it.
+func changedFiles(msgs []llm.Message, reg *tool.Registry, done bool) []string {
 	var files []string
 	seen := map[string]bool{}
 	for i, m := range msgs {
 		for j, tc := range m.ToolCalls {
 			rc := resolveCall(reg, tc)
-			if rc.refuse != "" || rc.tool != "file" {
+			if rc.refuse != "" || rc.tool != "file" || (done && rc.action == "") {
 				continue
 			}
 			switch rc.action {
 			case "read", "list", "find", "search":
 				continue // read-only — not something the next task needs to be told "already happened"
 			}
-			if k := i + 1 + j; k < len(msgs) && msgs[k].Role == "tool" && strings.Contains(firstLine(msgs[k].Content), "was NOT run") {
+			k := i + 1 + j
+			if k < len(msgs) && msgs[k].Role == "tool" && strings.Contains(firstLine(msgs[k].Content), "was NOT run") {
 				continue // refused by plan or read-only mode: nothing was touched
+			}
+			if done && (k >= len(msgs) || msgs[k].Role != "tool" || msgs[k].IsError) {
+				continue
 			}
 			if p, _ := rc.params["path"].(string); p != "" && !seen[p] {
 				seen[p] = true
@@ -1321,7 +1327,7 @@ func changedFiles(msgs []llm.Message, reg *tool.Registry) []string {
 }
 
 func actionsDigest(msgs []llm.Message, reg *tool.Registry) string {
-	files := changedFiles(msgs, reg)
+	files := changedFiles(msgs, reg, false)
 	// First-seen order (cmdOrder), latest-seen outcome (cmdEntry, overwritten on
 	// each repeat): a command retried later in the SAME task — e.g. it failed,
 	// got fixed, then succeeded — must be recorded with its LATEST result, not

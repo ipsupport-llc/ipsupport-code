@@ -1203,6 +1203,9 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		if cmd := m.pasteImagePath(k); cmd != nil {
+			return m, cmd
+		}
 		if k.String() == "ctrl+v" {
 			if cmd := m.pasteImage(); cmd != nil {
 				return m, cmd
@@ -1312,6 +1315,9 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	default: // idle
+		if cmd := m.pasteImagePath(k); cmd != nil {
+			return m, cmd
+		}
 		if k.String() == "ctrl+v" {
 			if cmd := m.pasteImage(); cmd != nil {
 				return m, cmd
@@ -2985,7 +2991,7 @@ var keyHelp = [][2]string{
 	{"ctrl+u", "clear the input · ctrl+l clear the screen · PgUp/PgDn scroll the log"},
 	{"esc", "cancel the running task, or back out of a panel"},
 	{"ctrl+t", "while a task runs: toggle a live view of the model's reasoning/thinking text"},
-	{"ctrl+v", "paste a screenshot from the clipboard as [image #N] — sent with the message (macOS; text pastes as before)"},
+	{"ctrl+v", "paste a screenshot from the clipboard as [image #N] — sent with the message (macOS; text pastes as before); an image file dragged or pasted in as its path works anywhere"},
 	{"ctrl+x ctrl+s", "while a task runs: stop it and send what you typed (queued + input) at once"},
 	{"ctrl+x ctrl+x", "while a task runs: send what you typed into it — it lands on its next turn"},
 	{"ctrl+c", "quit"},

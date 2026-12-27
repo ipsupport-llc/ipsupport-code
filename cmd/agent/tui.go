@@ -2860,7 +2860,7 @@ func (m *tuiModel) queuedView() []string {
 		return nil
 	}
 	const max = 4
-	out := []string{cDim.Render("  queued — runs after this · ↑ to edit or drop the last:")}
+	out := []string{cDim.Render(m.queueHeader())}
 	for i, q := range m.queued {
 		if i == max {
 			out = append(out, cDim.Render(fmt.Sprintf("  … +%d more", len(m.queued)-max)))
@@ -2876,6 +2876,25 @@ func (m *tuiModel) queuedView() []string {
 		out = append(out, cYou.Render("  ▹ ")+line) // NOT ⟳ — that's the live network-retry status; a queued item isn't retrying anything
 	}
 	return out
+}
+
+// queueHeader heads the queue with what can be done with it — the longest
+// wording that fits on one row, since the space kept for the queue counts it
+// as one.
+func (m *tuiModel) queueHeader() string {
+	if m.state != stRunning || m.busyMsg != "" {
+		return "  queued:" // a prompt or panel has the keys, or no task to stop or steer
+	}
+	for _, h := range []string{
+		"  queued — runs after this · ↑ edit or drop the last · ctrl+x ctrl+s stop the task and send now · ctrl+x ctrl+x send into the task:",
+		"  queued · ↑ edit the last · ctrl+x ctrl+s send now · ctrl+x ctrl+x into the task:",
+		"  queued · ↑ edit · ^X^S send now · ^X^X into the task:",
+	} {
+		if m.width <= 0 || lipgloss.Width(h) <= m.width {
+			return h
+		}
+	}
+	return "  queued:"
 }
 
 // syncViewport re-fits the log to the current size (the queue region changed how

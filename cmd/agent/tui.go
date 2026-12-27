@@ -1786,6 +1786,10 @@ func (m *tuiModel) runCommand(line string) (tea.Model, tea.Cmd) {
 		m.push(m.renderHelp()...)
 	case "/status":
 		m.push(m.renderStatus()...)
+	case "/context":
+		for _, l := range m.app.contextReport().lines(func(c lipgloss.Color, s string) string { return lipgloss.NewStyle().Foreground(c).Render(s) }) {
+			m.push("  " + l)
+		}
 	case "/usage":
 		if lines, handled := m.app.usageManage(strings.TrimSpace(rest)); handled {
 			m.pushLines(lines)
@@ -2097,7 +2101,7 @@ func (m *tuiModel) commandWhileBusy(line string) (tea.Model, tea.Cmd) {
 	switch cmd {
 	case "/exit", "/quit":
 		return m, tea.Quit
-	case "/status", "/help", "/?", "/color", "/diff", "/history", "/jobs", "/snip", "/license", "/licenses":
+	case "/status", "/context", "/help", "/?", "/color", "/diff", "/history", "/jobs", "/snip", "/license", "/licenses":
 		// Always safe: pure info (incl. /history <filter> and the read-only /diff),
 		// /color which only recolors the frame, or /snip (edits the input / its own
 		// store, never the running stack).
@@ -2888,6 +2892,7 @@ type cmdInfo struct{ name, desc string }
 var commandList = []cmdInfo{
 	{"/help", "this list"},
 	{"/status", "config, knowledge base, trace paths"},
+	{"/context", "where the context goes: system prompt, tools, memory, the task's work, free room"},
 	{"/usage", "token history (day/week/month, by model); clear · purge <days> · retain <days>"},
 	{"/budget", "<usd>|off — cap estimated spend per run; refuses new tasks once hit"},
 	{"/jobs", "background sub-agent jobs: list · result <id> · kill <id>"},

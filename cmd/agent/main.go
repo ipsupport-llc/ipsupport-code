@@ -5152,6 +5152,8 @@ func (a *app) command(ctx context.Context, line string) (quit bool) {
 		fmt.Print(helpText())
 	case "/status":
 		fmt.Print(a.statusText())
+	case "/context":
+		printLines(a.contextReport().plain())
 	case "/usage":
 		if lines, handled := a.usageManage(rest); handled {
 			for _, l := range lines {

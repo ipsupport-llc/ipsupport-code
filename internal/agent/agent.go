@@ -199,6 +199,12 @@ type Agent struct {
 	// pendingQuestion is what the last run on this goal stopped to ask the user
 	// (Transcript.Asked) — see SetPendingQuestion.
 	pendingQuestion string
+	// fullHistory keeps each task's whole conversation in the session, tool
+	// calls and results included (see SetFullHistory); onProgress, and
+	// progress under historyMu, carry it out while the task still runs.
+	fullHistory bool
+	onProgress  func([]llm.Message)
+	progress    []llm.Message
 	// images go with the next run's message, once (see SetImages).
 	images []string
 
@@ -1142,6 +1148,7 @@ func trimPlaceholder(content string) string {
 // ("continue") has context — the edits/output are already on disk/screen. Covers
 // the user's cancel and any mid-run failure (runaway cap, transport error).
 func stopNote(msgs []llm.Message, cancelled bool, err error, reg *tool.Registry) string {
+	msgs = llm.Current(msgs)
 	var did []string
 	for _, m := range msgs {
 		if m.Role == "assistant" {
@@ -1204,9 +1211,11 @@ func (a *Agent) Detached() bool { return a.detached.Load() }
 // assistant text (not to final, which is what the user already saw), so the
 // next task's context — and a later summary of it — knows what really
 // happened on disk instead of relying on the model's own final-answer prose.
-func (a *Agent) remember(goal, sent, final string, msgs []llm.Message) {
+//
+// With full memory the whole turn is stored instead; whole reports that.
+func (a *Agent) remember(goal, sent, final string, msgs []llm.Message) (whole bool) {
 	if a.detached.Load() {
-		return
+		return false
 	}
 	entry := final + steersDigest(msgs)
 	record := strings.TrimSpace(actionsDigest(msgs, a.reg))
@@ -1226,8 +1235,89 @@ func (a *Agent) remember(goal, sent, final string, msgs []llm.Message) {
 	a.notes, a.sentNotes = a.notes[a.sentNotes:], 0
 	a.notesMu.Unlock()
 	a.historyMu.Lock()
+	defer a.historyMu.Unlock()
+	if a.fullHistory {
+		// The earlier messages are taken from msgs too: near the window old
+		// tool results were trimmed in them, and the next prompt has to repeat
+		// what the server last saw.
+		a.history, a.progress = wholeTurn(msgs, final, record), nil
+		return true
+	}
 	a.appendHistoryLocked(llm.User(sent), llm.Message{Role: "assistant", Content: entry, Record: record})
+	return false
+}
+
+// SetFullHistory keeps every task's whole conversation in the session — the
+// model's messages, its tool calls and their results, not its thinking — so a
+// later task goes on from exactly where this one was. The message cap does
+// not apply: it counts messages, and one task can be hundreds.
+func (a *Agent) SetFullHistory(on bool) { a.fullHistory = on }
+
+// SetProgress registers fn to receive, with full memory, the session as it
+// would be if the run ended now: before each of the model's turns, so a
+// program closed or killed mid-task loses at most the step it was on.
+func (a *Agent) SetProgress(fn func([]llm.Message)) { a.onProgress = fn }
+
+// closedMidTask answers for a run the program never saw the end of.
+const closedMidTask = "(stopped mid-task: the program was closed before the task finished. Everything above is what was done — say 'continue' or what to do next.)"
+
+func (a *Agent) saveProgress(msgs []llm.Message) {
+	if !a.fullHistory || a.detached.Load() {
+		return
+	}
+	h := wholeTurn(msgs, closedMidTask, strings.TrimSpace(actionsDigest(msgs, a.reg)))
+	a.historyMu.Lock()
+	a.progress = h
 	a.historyMu.Unlock()
+	if a.onProgress != nil {
+		a.onProgress(append([]llm.Message(nil), h...))
+	}
+}
+
+// KeepProgress puts an abandoned run's conversation so far into the session.
+// Call after Detach, which stops the run from touching it again.
+func (a *Agent) KeepProgress() {
+	a.historyMu.Lock()
+	defer a.historyMu.Unlock()
+	if a.progress != nil {
+		a.history, a.progress = a.progress, nil
+	}
+}
+
+// wholeTurn is a run's messages as full memory keeps them: without the system
+// prompt, the thinking and the images, every tool call answered (a server
+// refuses one that isn't), and final as the last word.
+func wholeTurn(msgs []llm.Message, final, record string) []llm.Message {
+	in := llm.WithoutImages(msgs)
+	if n := len(in); n > 0 && in[n-1].Role == "assistant" && len(in[n-1].ToolCalls) == 0 {
+		in = in[:n-1] // final is this message, cleaned
+	}
+	out := make([]llm.Message, 0, len(in)+1)
+	for i := 0; i < len(in); i++ {
+		m := in[i]
+		if m.Role == "system" {
+			continue
+		}
+		m.Past, m.Reasoning, m.FinishReason = false, "", ""
+		out = append(out, m)
+		if len(m.ToolCalls) == 0 {
+			continue
+		}
+		answered := map[string]bool{}
+		for i+1 < len(in) && in[i+1].Role == "tool" {
+			i++
+			r := in[i]
+			r.Past = false
+			answered[r.ToolCallID] = true
+			out = append(out, r)
+		}
+		for _, tc := range m.ToolCalls {
+			if !answered[tc.ID] {
+				out = append(out, llm.ToolResult(tc.ID, tc.Name, "(stopped before this call finished)"))
+			}
+		}
+	}
+	return append(out, llm.Message{Role: "assistant", Content: final, Record: record})
 }
 
 // AppendHistory adds messages to the end of session memory. It is an ordinary
@@ -1298,6 +1388,7 @@ func steersDigest(msgs []llm.Message) string {
 // failed edit didn't change the file, and saying it did would have the next
 // task build on it.
 func changedFiles(msgs []llm.Message, reg *tool.Registry, done bool) []string {
+	msgs = llm.Current(msgs)
 	var files []string
 	seen := map[string]bool{}
 	for i, m := range msgs {
@@ -1327,6 +1418,7 @@ func changedFiles(msgs []llm.Message, reg *tool.Registry, done bool) []string {
 }
 
 func actionsDigest(msgs []llm.Message, reg *tool.Registry) string {
+	msgs = llm.Current(msgs)
 	files := changedFiles(msgs, reg, false)
 	// First-seen order (cmdOrder), latest-seen outcome (cmdEntry, overwritten on
 	// each repeat): a command retried later in the SAME task — e.g. it failed,
@@ -1503,6 +1595,12 @@ const planOffNote = `PLAN MODE is now OFF: you may change files, run commands an
 func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error) {
 	a.emit("goal", map[string]any{"text": goal})
 	hist := a.History() // guarded snapshot — see historyMu
+	if a.fullHistory {
+		for i := range hist {
+			hist[i].Past = true
+		}
+	}
+	turnKept := false // this run's messages are in the session, whatever joined them included
 	msgs := make([]llm.Message, 0, len(hist)+3)
 	msgs = append(msgs, llm.System(a.system))
 	msgs = append(msgs, hist...) // session memory
@@ -1561,7 +1659,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 	// to repeat byte for byte (ADR 0015).
 	var delivered []llm.Message
 	defer func() {
-		if !a.detached.Load() {
+		if !a.detached.Load() && !turnKept {
 			a.AppendHistory(delivered...)
 		}
 	}()
@@ -1587,6 +1685,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				delivered = append(delivered, extra...)
 			}
 		}
+		a.saveProgress(msgs)
 		// /btw side questions: answer each in one no-tools turn from the live
 		// context, then continue the task (the answer isn't fed back into it).
 		if a.asides != nil {
@@ -1673,11 +1772,11 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				// off is worth as much.
 				kept := tr.Final
 				words := lastWords(msgs[min(len(hist)+2, len(msgs)):])
-				if words != "" {
+				if words != "" && !a.fullHistory { // full memory has them where they were said
 					kept += "\n\nLast said before the stop:\n" + words
 				}
 				if acted || words != "" {
-					a.remember(goal, sent, kept, msgs)
+					turnKept = a.remember(goal, sent, kept, msgs)
 				}
 				return tr, nil
 			}
@@ -1986,7 +2085,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			}
 			tr.PromptTokens = promptTokens
 			a.emit("final", map[string]any{"text": clean, "suggest": suggest, "made_up": tr.MadeUp})
-			a.remember(goal, sent, clean, msgs)
+			turnKept = a.remember(goal, sent, clean, msgs)
 			return tr, nil
 		}
 
@@ -2069,7 +2168,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 					tr.Messages = msgs
 					tr.PromptTokens = promptTokens
 					a.emit("final", map[string]any{"text": msg, "suggest": stuckSuggest, "exhausted": true})
-					a.remember(goal, sent, msg, msgs)
+					turnKept = a.remember(goal, sent, msg, msgs)
 					return tr, nil
 				}
 			}
@@ -2118,7 +2217,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 	tr.Final = clean
 	tr.PromptTokens = promptTokens
 	a.emit("final", map[string]any{"text": clean, "suggest": suggest, "exhausted": true, "made_up": tr.MadeUp})
-	a.remember(goal, sent, clean, msgs)
+	turnKept = a.remember(goal, sent, clean, msgs)
 	return tr, nil
 }
 
@@ -2333,7 +2432,7 @@ func IsSteerMessage(content string) bool {
 // first, as they typed them.
 func steersIn(msgs []llm.Message) []string {
 	var out []string
-	for _, m := range msgs {
+	for _, m := range llm.Current(msgs) {
 		if m.Role != "user" || !IsSteerMessage(m.Content) {
 			continue
 		}

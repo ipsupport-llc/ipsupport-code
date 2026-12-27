@@ -3712,6 +3712,11 @@ func (a *app) wire() error {
 			hist = rawMemoryMaxHistory
 		}
 	}
+	if a.cfg.Memory == "full" {
+		hist = 0 // no cap: it counts messages, and one task can be hundreds
+		a.ag.SetFullHistory(true)
+		a.ag.SetProgress(a.saveSessionAs)
+	}
 	a.ag.SetMaxHistory(hist)
 	a.refreshTelemetry() // a.cfg may have changed under it — /offline, /login, a model switch
 	return nil
@@ -4096,9 +4101,21 @@ func (a *app) saveSession() {
 	if a.readOnly {
 		return // a throwaway session
 	}
-	sf := sessionFile{History: a.ag.History(), Workdir: a.workdirRel()}
+	a.saveSessionAs(a.ag.History())
+}
+
+// saveSessionAs writes h as the active session.
+func (a *app) saveSessionAs(h []llm.Message) {
+	if a.readOnly {
+		return
+	}
+	perm := os.FileMode(0o644)
+	if a.cfg.Memory == "full" {
+		perm = 0o600 // it holds what the tools read and printed
+	}
+	sf := sessionFile{History: h, Workdir: a.workdirRel()}
 	if data, err := json.Marshal(sf); err == nil {
-		_ = writeShared(a.sessionPath(), data, 0o644)
+		_ = writeShared(a.sessionPath(), data, perm)
 	}
 }
 
@@ -4635,7 +4652,7 @@ func (a *app) recordRun(tr agent.Transcript) {
 	a.statusMu.Lock()
 	a.tasks++
 	a.steps += tr.Steps
-	for _, m := range tr.Messages {
+	for _, m := range llm.Current(tr.Messages) {
 		if m.Role == "tool" {
 			a.toolCalls++
 		}

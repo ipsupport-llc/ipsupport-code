@@ -1148,6 +1148,17 @@ On Windows, `run.shell` picks the shell commands run in: unset uses `pwsh` if
 installed, else Windows PowerShell; or set `pwsh`, `powershell` or `cmd`
 (`ipsupport-code config set run.shell cmd`). Elsewhere it is always `sh`.
 
+**Picking up exactly where you stopped.** By default a session keeps your messages
+and the final answers, not the steps between. `ipsupport-code config set memory
+full` (or `/config` → memory) keeps everything but the model's thinking: its
+messages, tool calls and their results. The session is saved before each of the
+model's turns, so after esc, `/exit` or a crash the next run goes on from the last
+finished step. Prompts grow accordingly, and a restored session has to be read in
+full by the server once, so this is for a fast one with a big context window. Near
+the window the session is folded into a recap at `compact_threshold` as usual. The
+session file then holds what the tools read and printed, and is readable by you
+only.
+
 Cross-task memory: once the context window fills past `compact_threshold`
 (default `0.75`), the session is folded into an LLM-written recap to free
 headroom — `memory raw` turns that off entirely, keeping turns verbatim and

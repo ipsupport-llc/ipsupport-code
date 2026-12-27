@@ -351,8 +351,10 @@ type Config struct {
 	// (default) folds older turns into an LLM-written recap once the context
 	// window passes CompactThreshold; "raw" never summarizes — turns stay
 	// verbatim, and only the oldest ones are dropped outright (no paraphrase)
-	// once there are too many to keep. An unrecognized value falls back to
-	// "summary".
+	// once there are too many to keep; "full" keeps each task's whole
+	// conversation, tool calls and results included, saved as it runs, and
+	// folds it into a recap like "summary" near the window. An unrecognized
+	// value falls back to "summary".
 	Memory string `json:"memory,omitempty"`
 	// CompactThreshold overrides the fraction of the context window at which
 	// "summary" memory folds history into a recap. 0 = built-in default (0.75).
@@ -819,7 +821,8 @@ func SaveTelemetry(on bool) error { return mergeGlobalKeys(map[string]any{"telem
 func SaveOffline(off bool) error { return mergeGlobalKeys(map[string]any{"offline": off}) }
 
 // SaveMemory persists the cross-task memory strategy globally ("" = summary
-// default, "raw" = never auto-compact — see Config.Memory).
+// default, "raw" = never auto-compact, "full" = keep tool calls and results —
+// see Config.Memory).
 func SaveMemory(mode string) error { return mergeGlobalKeys(map[string]any{"memory": mode}) }
 
 // SaveCompactThreshold persists the auto-compact fill-level override globally

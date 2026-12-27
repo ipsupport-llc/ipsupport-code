@@ -80,17 +80,21 @@ type tuiModel struct {
 	// strings.Builder (not a plain string) specifically so appending a new
 	// line in push() is amortized O(1) instead of reallocating+copying the
 	// WHOLE accumulated log on every "+=" (strings are immutable in Go).
-	queued        []string // pending user messages (tasks + /commands), drained in order
-	steer         []string // /btw asides for the current run — pinned above the input, not in scrollback; cleared when the task ends
-	histIdx       int      // recall cursor into app.promptHist; == len means "not browsing"
-	histDraft     string   // in-progress input saved when history browsing begins
-	pendingMode   *mode    // the last mode chosen via shift+tab mid-task — the base the next press cycles from; what applies is app.queuedMode
-	taskDoneAway  bool     // a task finished while a modal panel was open over it; finalize on panel close
-	planTask      bool     // the running task started in plan mode → offer accept-plan when it finishes
-	taskCancelled bool     // the running task was cancelled by esc → don't offer accept-plan
-	epoch         int64    // current run's epoch (mirrors app.taskEpoch) — stale taskDoneMsgs are ignored
-	searchQuery   string   // Ctrl+R reverse-search query (stHistSearch)
-	searchIdx     int      // index into app.promptHist of the current match; -1 = none
+	queued        []string       // pending user messages (tasks + /commands), drained in order
+	steer         []string       // /btw asides for the current run — pinned above the input, not in scrollback; cleared when the task ends
+	histIdx       int            // recall cursor into app.promptHist; == len means "not browsing"
+	histDraft     string         // in-progress input saved when history browsing begins
+	pendingMode   *mode          // the last mode chosen via shift+tab mid-task — the base the next press cycles from; what applies is app.queuedMode
+	taskDoneAway  bool           // a task finished while a modal panel was open over it; finalize on panel close
+	planTask      bool           // the running task started in plan mode → offer accept-plan when it finishes
+	taskCancelled bool           // the running task was cancelled by esc → don't offer accept-plan
+	typo          typoGuard      // holds back a mistyped /command once
+	chordX        bool           // ctrl+x was pressed while a task runs; the next key says what to do
+	images        map[int]string // pasted images by their [image #N] number (see pasteImage)
+	imageN        int            // the last [image #N] number given out
+	epoch         int64          // current run's epoch (mirrors app.taskEpoch) — stale taskDoneMsgs are ignored
+	searchQuery   string         // Ctrl+R reverse-search query (stHistSearch)
+	searchIdx     int            // index into app.promptHist of the current match; -1 = none
 	pending       *approvalReq
 	preApprove    uiState         // state being interrupted when stApprove was entered — stRunning normally, or stIdle when a background job's approval is answered via ↑ while idle; restored when the approval is resolved
 	approveChoice bool            // selected Yes(true)/No(false) while answering an approval
@@ -446,7 +450,7 @@ func bannerLines(name, ver, provider, model, cwd string, window int, accent lipg
 		Padding(0, 2).
 		Render(body)
 	tip := cDim.Render(`type a task — e.g. "explain what main.go does" — or /help for commands`)
-	keys := cDim.Render("Tab complete · ctrl+r history · alt+enter newline · ctrl+u clear · ctrl+g redraw · ctrl+c quit · shift+tab auto/plan/manual")
+	keys := cDim.Render("Tab complete · ctrl+r history · alt+enter or \\ enter newline · ctrl+u clear · ctrl+g redraw · ctrl+c quit · shift+tab auto/plan/manual")
 	return append(strings.Split(box, "\n"), "", tip, keys)
 }
 
@@ -700,6 +704,8 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case imagePastedMsg:
+		return m.imagePasted(msg)
 	case taskDoneMsg:
 		if msg.epoch != m.epoch {
 			// A force-detached (orphaned) run finally landed — the UI moved on to a
@@ -945,6 +951,9 @@ func insertedText(k tea.KeyMsg) (string, bool) {
 }
 
 func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.chordX && k.String() != "ctrl+s" && k.String() != "ctrl+x" {
+		m.chordX = false // ctrl+x is answered by the very next key or not at all
+	}
 	switch k.String() {
 	case "ctrl+c":
 		return m, tea.Quit
@@ -1177,7 +1186,30 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil // ignore other keys; keep showing the prompt
 
 	case stRunning:
+		if m.chordX { // the key after ctrl+x
+			m.chordX = false
+			switch k.String() {
+			case "ctrl+s":
+				return m.sendNow()
+			case "ctrl+x":
+				m.steerNow()
+				return m, nil
+			}
+		}
+		if k.String() == "ctrl+v" {
+			if cmd := m.pasteImage(); cmd != nil {
+				return m, cmd
+			}
+		}
+		if m.inputTakes(k.String()) {
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(k)
+			return m, cmd
+		}
 		switch k.String() {
+		case "ctrl+x":
+			m.chordX = true
+			return m, nil
 		case "y", "Y", "n", "N", "a", "A":
 			// Answer a pending approval directly — but only with an empty input, so
 			// typing a word starting with y/n/a mid-sentence still just types.
@@ -1196,43 +1228,29 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.input, cmd = m.input.Update(k)
 			return m, cmd
 		case "esc":
-			if m.cancel == nil && m.busyMsg != "" {
-				// A non-task chore (update / compact / model list) has no cancel
-				// hook — saying "cancelling" would be a lie.
-				m.push(cDim.Render("  " + m.busyMsg + " can't be cancelled — it finishes on its own"))
+			return m.cancelRun()
+		case "enter":
+			if m.backslashNewline() {
 				return m, nil
 			}
-			if m.state == stRunning && m.taskCancelled {
-				// Already asked to cancel and it still hasn't stopped — the request
-				// is wedged (classic after the laptop sleeps: a dead socket read that
-				// ignores cancellation). Force-detach so the UI isn't held hostage.
-				return m.forceDetach()
-			}
-			if m.cancel != nil {
-				m.cancel()
-			}
-			m.taskCancelled = true // a cancelled plan run shouldn't pop the accept-plan prompt
-			m.bridge.Abort()       // deny any in-flight approvals so no tool goroutine hangs
-			m.push(cDim.Render("  …cancelling  (esc again to force-detach if it's stuck)"))
-			if m.pending != nil {
-				// The shown approval consumed the single reader; re-arm one so the
-				// next task's approvals are still read. Deny it outright: one asked
-				// before this task began holds an earlier abort signal, which
-				// Abort never closes.
-				if m.pending.dismiss != nil {
-					close(m.pending.dismiss)
-				}
-				m.pending = nil
-				return m, m.waitApproval()
-			}
-			return m, nil
-		case "enter":
 			line := strings.TrimSpace(m.input.Value())
 			if line == "" {
 				return m, nil
 			}
-			m.input.SetValue("")
+			if hint := m.typo.check(line); hint != "" {
+				m.push(cDim.Render("  " + hint))
+				return m, nil // the line stays in the input, and out of the history
+			}
+			// A steer note is text: one that marks an image is refused here,
+			// before the draft is cleared, whether /steer or a standing goal's.
+			if name, rest := splitCommand(line); name == "/steer" && !m.steerable(rest) {
+				return m, nil
+			}
+			if !isCommandLine(line) && m.app.goalSnapshot().Text != "" && !m.steerable(line) {
+				return m, nil
+			}
 			m.recordInput(line)
+			m.input.SetValue("")
 			if isCommandLine(line) {
 				return m.commandWhileBusy(line)
 			}
@@ -1287,14 +1305,31 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	default: // idle
+		if k.String() == "ctrl+v" {
+			if cmd := m.pasteImage(); cmd != nil {
+				return m, cmd
+			}
+		}
+		if m.inputTakes(k.String()) {
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(k)
+			return m, cmd
+		}
 		switch k.String() {
 		case "enter":
+			if m.backslashNewline() {
+				return m, nil
+			}
 			line := strings.TrimSpace(m.input.Value())
 			if line == "" {
 				return m, nil // empty Enter is a no-op (shell is `!` or /shell)
 			}
-			m.input.SetValue("")
+			if hint := m.typo.check(line); hint != "" {
+				m.push(cDim.Render("  " + hint))
+				return m, nil // the line stays in the input, and out of the history
+			}
 			m.recordInput(line)
+			m.input.SetValue("")
 			return m.submit(line)
 		case "tab":
 			switch {
@@ -1376,11 +1411,157 @@ func (m *tuiModel) applyPendingMode() {
 	}
 }
 
+// sendNow is ctrl+x ctrl+s: stop the running task and go on with what was
+// typed for after it — the queue as it stands, what is in the input last —
+// at once, in order, so a queued /command still applies before the text
+// that follows it.
+func (m *tuiModel) sendNow() (tea.Model, tea.Cmd) {
+	s := strings.TrimSpace(m.input.Value())
+	if s != "" {
+		if hint := m.typo.check(s); hint != "" {
+			m.push(cDim.Render("  " + hint))
+			return m, nil
+		}
+	}
+	// Stopping the task is for a message to go instead; commands alone wait
+	// their turn as they would have.
+	isText := func(q string) bool { return !isCommandLine(q) }
+	if !slices.ContainsFunc(m.queued, isText) && (s == "" || isCommandLine(s)) {
+		m.push(cDim.Render("  no message typed to send — esc stops the task"))
+		return m, nil
+	}
+	if s != "" {
+		m.recordInput(s)
+		m.queued = append(m.queued, s)
+		m.input.SetValue("")
+	}
+	m.syncViewport()
+	return m.cancelRun()
+}
+
+// steerNow is ctrl+x ctrl+x: what was typed goes into the running task, on
+// its next turn. The queue goes too when it holds no /command; a queued
+// command means what follows it was written for after it, so then only the
+// input goes.
+func (m *tuiModel) steerNow() {
+	input := strings.TrimSpace(m.input.Value())
+	if input != "" && isCommandLine(input) {
+		m.push(cDim.Render("  a command can't steer the task — Enter queues it"))
+		return
+	}
+	if input != "" {
+		if hint := m.typo.check(input); hint != "" {
+			m.push(cDim.Render("  " + hint))
+			return
+		}
+	}
+	takeQueue := !slices.ContainsFunc(m.queued, isCommandLine)
+	var parts []string
+	if takeQueue {
+		parts = append(parts, m.queued...)
+	}
+	if input != "" {
+		parts = append(parts, input)
+	}
+	text := strings.Join(parts, "\n\n")
+	if text == "" {
+		m.push(cDim.Render("  nothing typed to steer with"))
+		return
+	}
+	if !m.steerable(text) {
+		return
+	}
+	if takeQueue {
+		m.queued = nil
+	}
+	if input != "" {
+		m.recordInput(input)
+		m.input.SetValue("")
+	}
+	m.addSteer(text)
+	m.push(cYou.Render("❯ ") + text)
+	m.push(cDim.Render("  ↪ steering the running task — it lands on its next turn"))
+}
+
+// steerable says whether text can go as a steer note, and why not when it
+// can't: a note is text, so an image marked in it would never reach the model.
+func (m *tuiModel) steerable(text string) bool {
+	if len(m.imagesIn(text)) == 0 {
+		return true
+	}
+	m.push(cDim.Render("  an image can't go into a running task — send it as a plain message: Enter queues it, ctrl+x ctrl+s sends it now"))
+	return false
+}
+
+// inputTakes reports whether a cursor key moves in the input rather than
+// scrolling the log or recalling history: Home and End whenever there is text,
+// ↑ and ↓ inside text of several lines until the cursor is on its first or
+// last line.
+func (m *tuiModel) inputTakes(key string) bool {
+	switch key {
+	case "home", "end":
+		return m.input.Value() != ""
+	case "up":
+		return m.input.LineCount() > 1 && m.input.Line() > 0
+	case "down":
+		return m.input.LineCount() > 1 && m.input.Line() < m.input.LineCount()-1
+	}
+	return false
+}
+
+// backslashNewline turns a backslash at the end of the input into a new line when
+// Enter is pressed — a newline that needs no terminal setup, where alt+enter
+// needs Option set to act as Meta.
+func (m *tuiModel) backslashNewline() bool {
+	v := m.input.Value()
+	if !strings.HasSuffix(v, "\\") {
+		return false
+	}
+	m.input.SetValue(strings.TrimSuffix(v, "\\") + "\n")
+	return true
+}
+
+// cancelRun is esc while a task runs: cancel it, and force-detach when an
+// earlier cancel is still stuck.
+func (m *tuiModel) cancelRun() (tea.Model, tea.Cmd) {
+	if m.cancel == nil && m.busyMsg != "" {
+		// A non-task chore (update / compact / model list) has no cancel
+		// hook — saying "cancelling" would be a lie.
+		m.push(cDim.Render("  " + m.busyMsg + " can't be cancelled — it finishes on its own"))
+		return m, nil
+	}
+	if m.state == stRunning && m.taskCancelled {
+		// Already asked to cancel and it still hasn't stopped — the request
+		// is wedged (classic after the laptop sleeps: a dead socket read that
+		// ignores cancellation). Force-detach so the UI isn't held hostage.
+		return m.forceDetach()
+	}
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.taskCancelled = true // a cancelled plan run shouldn't pop the accept-plan prompt
+	m.bridge.Abort()       // deny any in-flight approvals so no tool goroutine hangs
+	m.push(cDim.Render("  …cancelling  (esc again to force-detach if it's stuck)"))
+	if m.pending != nil {
+		// The shown approval consumed the single reader; re-arm one so the
+		// next task's approvals are still read. Deny it outright: one asked
+		// before this task began holds an earlier abort signal, which
+		// Abort never closes.
+		if m.pending.dismiss != nil {
+			close(m.pending.dismiss)
+		}
+		m.pending = nil
+		return m, m.waitApproval()
+	}
+	return m, nil
+}
+
 // afterTask hands control back once a finished task is off the screen: the plan
 // handshake for a plan-mode task, else idle — compacting first when the context
 // is near its limit — then anything queued. A task that finished behind a modal
 // gets the same through finalizeTaskDoneAway when the modal closes.
 func (m *tuiModel) afterTask() (tea.Model, tea.Cmd) {
+	m.chordX = false // a ctrl+x pressed as the task ended means nothing now
 	if m.planTask && !m.taskCancelled && len(m.queued) == 0 {
 		// A plan-mode task just proposed a plan — offer the accept→execute handshake.
 		m.planTask = false
@@ -1581,6 +1762,14 @@ func (m *tuiModel) drainQueue() (tea.Model, tea.Cmd) {
 	for len(m.queued) > 0 {
 		next := m.queued[0]
 		m.queued = m.queued[1:]
+		if !isCommandLine(next) {
+			// Messages typed one after another while the last task ran are one
+			// thought: they go as one task, not a task each.
+			for len(m.queued) > 0 && !isCommandLine(m.queued[0]) {
+				next += "\n\n" + m.queued[0]
+				m.queued = m.queued[1:]
+			}
+		}
 		m.syncViewport()                                // it left the pinned queue
 		m.push(cYou.Render("❯ ") + redactSecrets(next)) // a queued /ai key carries its token
 		if isCommandLine(next) {
@@ -1596,10 +1785,10 @@ func (m *tuiModel) drainQueue() (tea.Model, tea.Cmd) {
 	return m, m.input.Focus()
 }
 
-// isCommandLine reports whether a queued message is a slash-command or bang-shell,
-// not a task to run through the agent.
+// isCommandLine reports whether a queued message is one of our /commands or a
+// bang-shell, not a task to run through the agent.
 func isCommandLine(s string) bool {
-	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, "!")
+	return isCommand(s) || strings.HasPrefix(s, "!")
 }
 
 func (m *tuiModel) submit(line string) (tea.Model, tea.Cmd) {
@@ -1608,7 +1797,7 @@ func (m *tuiModel) submit(line string) (tea.Model, tea.Cmd) {
 		return m.runCommand("/shell")
 	case strings.HasPrefix(line, "!"): // !cmd — run one shell command
 		return m, m.runShellCmd(strings.TrimPrefix(line, "!"))
-	case strings.HasPrefix(line, "/"):
+	case isCommand(line):
 		return m.runCommand(line)
 	}
 	m.push(cYou.Render("❯ ") + line)
@@ -1659,6 +1848,10 @@ func (m *tuiModel) runCommand(line string) (tea.Model, tea.Cmd) {
 		m.push(m.renderHelp()...)
 	case "/status":
 		m.push(m.renderStatus()...)
+	case "/context":
+		for _, l := range m.app.contextReport().lines(func(c lipgloss.Color, s string) string { return lipgloss.NewStyle().Foreground(c).Render(s) }) {
+			m.push("  " + l)
+		}
 	case "/usage":
 		if lines, handled := m.app.usageManage(strings.TrimSpace(rest)); handled {
 			m.pushLines(lines)
@@ -1813,7 +2006,9 @@ func (m *tuiModel) runCommand(line string) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "/steer": // idle: the note is pinned and steers the next run you start
-		m.addSteer(rest)
+		if m.steerable(rest) {
+			m.addSteer(rest)
+		}
 		return m, nil
 	case "/btw": // idle: no running task — answer the side question right away
 		if q := strings.TrimSpace(rest); q != "" {
@@ -1970,7 +2165,7 @@ func (m *tuiModel) commandWhileBusy(line string) (tea.Model, tea.Cmd) {
 	switch cmd {
 	case "/exit", "/quit":
 		return m, tea.Quit
-	case "/status", "/help", "/?", "/color", "/diff", "/history", "/jobs", "/snip", "/license", "/licenses":
+	case "/status", "/context", "/help", "/?", "/color", "/diff", "/history", "/jobs", "/snip", "/license", "/licenses":
 		// Always safe: pure info (incl. /history <filter> and the read-only /diff),
 		// /color which only recolors the frame, or /snip (edits the input / its own
 		// store, never the running stack).
@@ -1978,7 +2173,9 @@ func (m *tuiModel) commandWhileBusy(line string) (tea.Model, tea.Cmd) {
 	case "/steer":
 		// Steer the LIVE task without stopping it: buffer the note for the model's
 		// next turn and pin it above the input — never into the scrolling log.
-		m.addSteer(rest)
+		if m.steerable(rest) {
+			m.addSteer(rest)
+		}
 		return m, nil
 	case "/btw":
 		// A quick SIDE question — the agent answers it in one no-tools turn between
@@ -2138,6 +2335,7 @@ func (m *tuiModel) startTask() (context.Context, context.CancelFunc) {
 	m.bridge.arm()                     // fresh abort signal so a previous cancel doesn't deny this task's approvals
 	m.planTask = m.app.planMode.Load() // remember so we can offer accept-plan when it finishes
 	m.taskCancelled = false
+	m.chordX = false
 	m.epoch = m.app.taskEpoch.Add(1) // this run's identity — a force-detach bumps it to orphan the run
 	tctx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
@@ -2184,10 +2382,11 @@ func (m *tuiModel) forceDetach() (tea.Model, tea.Cmd) {
 func (m *tuiModel) runTask(goal string) tea.Cmd {
 	tctx, cancel := m.startTask()
 	m.app.maybeRewireHistoryTool() // must run here, on this goroutine, before the task's own goroutine starts — see its doc
-	ep := m.epoch                  // captured synchronously so a later force-detach can't shift it
+	images := m.imagesIn(goal)
+	ep := m.epoch // captured synchronously so a later force-detach can't shift it
 	return func() tea.Msg {
 		defer cancel()
-		tr, learn := m.app.runTaskStreaming(tctx, goal, ep)
+		tr, learn := m.app.runTaskWithImages(tctx, goal, images, ep)
 		return taskDoneMsg{epoch: ep, tr: tr, reflect: learn}
 	}
 }
@@ -2735,13 +2934,16 @@ var keyHelp = [][2]string{
 	{"↑ / ↓", "recall & edit previous messages; ↑ also opens a pending approval / the last queued line"},
 	{"ctrl+r", "reverse-search the prompt history (type to narrow · ctrl+r older · enter use)"},
 	{"y / n / a", "on an approval: approve · deny · allow all of that kind this session"},
-	{"alt+enter", "newline in the input (also ctrl+j)"},
+	{"alt+enter", "newline in the input (also ctrl+j, or end the line with \\ and press Enter)"},
 	{"Tab", "complete a /command · a /cd dir · an @file path · or accept the NEXT suggestion"},
 	{"shift+tab", "toggle plan ⇄ auto (mid-task: applies on the next task)"},
 	{"!cmd  ·  !", "run one shell command · bare ! drops to a shell"},
 	{"ctrl+u", "clear the input · ctrl+l clear the screen · PgUp/PgDn scroll the log"},
 	{"esc", "cancel the running task, or back out of a panel"},
 	{"ctrl+t", "while a task runs: toggle a live view of the model's reasoning/thinking text"},
+	{"ctrl+v", "paste a screenshot from the clipboard as [image #N] — sent with the message (macOS; text pastes as before)"},
+	{"ctrl+x ctrl+s", "while a task runs: stop it and send what you typed (queued + input) at once"},
+	{"ctrl+x ctrl+x", "while a task runs: send what you typed into it — it lands on its next turn"},
 	{"ctrl+c", "quit"},
 }
 
@@ -2759,6 +2961,7 @@ type cmdInfo struct{ name, desc string }
 var commandList = []cmdInfo{
 	{"/help", "this list"},
 	{"/status", "config, knowledge base, trace paths"},
+	{"/context", "where the context goes: system prompt, tools, memory, the task's work, free room"},
 	{"/usage", "token history (day/week/month, by model); clear · purge <days> · retain <days>"},
 	{"/budget", "<usd>|off — cap estimated spend per run; refuses new tasks once hit"},
 	{"/jobs", "background sub-agent jobs: list · result <id> · kill <id>"},

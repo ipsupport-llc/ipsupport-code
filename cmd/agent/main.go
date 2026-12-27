@@ -688,6 +688,7 @@ type app struct {
 	skills    *skill.Store
 	reader    *bufio.Reader
 	stdin     *stdinOwner // the sole owner of reader's actual reads (see stdinOwner)
+	typo      typoGuard   // the REPL's: holds back a mistyped /command once
 
 	fileTracer trace.Tracer  // JSONL dataset
 	uiTracer   trace.Tracer  // live TUI (nil in plain mode)
@@ -5051,6 +5052,12 @@ func (a *app) runOne(ctx context.Context, goal string) error {
 // answer was already on screen. The caller decides where the pass runs: /loop
 // inline (the UI stays busy anyway), the TUI on its own goroutine.
 func (a *app) runTaskStreaming(ctx context.Context, goal string, epoch int64) (agent.Transcript, bool) {
+	return a.runTaskWithImages(ctx, goal, nil, epoch)
+}
+
+// runTaskWithImages is runTaskStreaming with image files sent along with the
+// task's message.
+func (a *app) runTaskWithImages(ctx context.Context, goal string, images []string, epoch int64) (agent.Transcript, bool) {
 	if a.budgetExceeded() {
 		a.emit("error", map[string]any{"text": a.budgetMsg()})
 		return agent.Transcript{}, false
@@ -5069,6 +5076,7 @@ func (a *app) runTaskStreaming(ctx context.Context, goal string, epoch int64) (a
 	a.ag.SetGoalGap(a.goalSnapshot().Missing)              // what the last attempt was found to be missing — see SetGoalGap
 	a.ag.SetPendingQuestion(a.goalSnapshot().Asked)        // the question it stopped on: this run's message answers it
 	a.ag.SetPriorGoalProgress(a.goalSnapshot().Progressed) // credit an earlier attempt's real progress on a resume that stumbles again
+	a.ag.SetImages(images)
 	waitSnapshot := a.approvalWaitNS.Load()
 	start := time.Now()
 	tr, err := a.ag.Run(ctx, goal)
@@ -5115,13 +5123,19 @@ func (a *app) repl(ctx context.Context) {
 		if line == "" {
 			continue
 		}
+		if !isCommand(line) {
+			if hint := a.typo.check(line); hint != "" {
+				fmt.Println(hint) // held back, and kept out of the history
+				continue
+			}
+		}
 		a.addPromptHist(line) // persist for /history + the TUI's ↑ recall
 		switch {
 		case line == "!":
 			a.runShell(ctx)
 		case strings.HasPrefix(line, "!"):
 			a.runShellLine(ctx, strings.TrimPrefix(line, "!"))
-		case strings.HasPrefix(line, "/"):
+		case isCommand(line):
 			if a.command(ctx, line) {
 				return
 			}
@@ -5147,6 +5161,8 @@ func (a *app) command(ctx context.Context, line string) (quit bool) {
 		fmt.Print(helpText())
 	case "/status":
 		fmt.Print(a.statusText())
+	case "/context":
+		printLines(a.contextReport().plain())
 	case "/usage":
 		if lines, handled := a.usageManage(rest); handled {
 			for _, l := range lines {

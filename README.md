@@ -949,6 +949,7 @@ Anything not starting with `/` is run as a task. Tab completes commands.
 | `/skills` | list / toggle / install on-demand instruction packs |
 | `/permissions` | relax approval for non-destructive file/shell actions |
 | `/status` | config, knowledge base, and trace paths |
+| `/context` | where the context goes: a grid of the window beside the system prompt, tool definitions, memory of earlier tasks, the task's own work, free room and the auto-compact point |
 | `/budget [usd]` | cap estimated spend per run — refuses new tasks once hit; `off` disables |
 | `/diff` | show uncommitted workspace changes (what the agent changed), colorized |
 | `/steer <note>` | fold a note into a **running** task without stopping it — lands on its next step, and the log shows when (esc cancels instead) |
@@ -971,7 +972,20 @@ Anything not starting with `/` is run as a task. Tab completes commands.
 
 The input is multi-line: paste a whole block (e.g. a YAML snippet) and it keeps
 its line breaks, the box grows and word-wraps instead of scrolling on one line,
-and **alt+enter** (or **ctrl+j**) inserts a newline by hand. **Enter** submits.
+and **alt+enter** (or **ctrl+j**, or a `\` at the end and **Enter**) inserts a
+newline by hand. **Enter** submits. In text of several lines **↑ / ↓** move
+between its lines, and **Home / End** (fn+← / fn+→ on a Mac) go to the start and
+end of the line.
+
+Only a line that starts with one of the commands above is a command; anything
+else, a pasted `// comment` or a `/path` included, goes to the model as typed. A
+`/word` one typo away from a command is held back once with a hint, and the same
+line again goes through.
+
+**Screenshots.** On macOS, **ctrl+v** with an image on the clipboard (e.g. after
+⌃⇧⌘4) puts `[image #1]` in the input, and the message that carries the mark sends
+the image with it. The model has to take images. The image goes with that task
+only; the session keeps the text.
 
 **History.** With an empty input, **↑ / ↓** recall previous messages to re-run or
 fix a typo — the first **↑** jumps to your last prompt. History is **persisted per
@@ -984,8 +998,11 @@ scroll the log.)
 Everything you type is a **message queue**. While a task runs the input stays
 live: Enter **queues** the next message — a task *or* a `/command` — pinned above
 the input and drained in order when the task finishes (deferred commands are no
-longer dropped). **↑** on an empty input pulls the last queued message back to
-edit or drop, and **esc** cancels.
+longer dropped). Messages queued one after another go as one task. **↑** on an
+empty input pulls the last queued message back to edit or drop, and **esc**
+cancels. **ctrl+x ctrl+s** stops the running task and sends what you typed (queued
+and in the input) at once; **ctrl+x ctrl+x** sends it into the running task
+instead, for its next turn.
 
 **Approvals.** When the agent asks to approve a file write or shell command, it
 takes over the keys: press **y** (approve), **n** (deny) or **a** — allow every

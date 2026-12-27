@@ -73,6 +73,11 @@ type Message struct {
 	// that saw such a list in its past answers began writing one itself, for
 	// actions it never took.
 	Record string
+	// Images are image files sent with a user message, read and encoded only
+	// when a request is built, so the bytes stay out of the trace and every
+	// size estimate. Never saved: a session file is not trusted to name files
+	// for the program to upload.
+	Images []string `json:"-"`
 }
 
 // Chatter is the one-method abstraction over any chat model with tool calling.
@@ -472,6 +477,9 @@ type wireMessage struct {
 	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
 	Name       string         `json:"name,omitempty"`
+	// parts replaces Content with content parts when the message carries
+	// images (see MarshalJSON).
+	parts []map[string]any
 }
 
 // Chat sends the conversation (and tool catalog) and returns the model's reply.
@@ -848,7 +856,7 @@ func (c *OpenAIClient) send(ctx context.Context, buf []byte, reqCompl *int, resp
 	// Estimate of the prompt we just sent (~4 bytes/token, this codebase's usual
 	// rough conversion — see e.g. the tool catalog budget) — the fallback below
 	// when a server never reports real usage numbers at all.
-	promptEstimate := len(buf) / 4
+	promptEstimate := estimatePrompt(buf)
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		start := time.Now()
 		var heard atomic.Bool // anything after the headers, data or keep-alive
@@ -1407,6 +1415,9 @@ func (c *OpenAIClient) Context() int {
 
 func toWire(m Message) wireMessage {
 	w := wireMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID, Name: m.Name}
+	if len(m.Images) > 0 {
+		w.parts = chatParts(m)
+	}
 	for _, tc := range m.ToolCalls {
 		var wtc wireToolCall
 		wtc.ID = tc.ID

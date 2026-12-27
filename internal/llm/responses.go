@@ -90,6 +90,10 @@ func responsesInput(msgs []Message) []map[string]any {
 				items = append(items, map[string]any{"type": "function_call", "call_id": tc.ID, "name": tc.Name, "arguments": validArgs(tc.Arguments)})
 			}
 		default: // user, and a system note further down the conversation
+			if len(m.Images) > 0 {
+				items = append(items, map[string]any{"type": "message", "role": m.Role, "content": responsesParts(m)})
+				continue
+			}
 			items = append(items, map[string]any{"type": "message", "role": m.Role, "content": m.Content})
 		}
 	}

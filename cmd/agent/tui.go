@@ -315,9 +315,11 @@ func (m *tuiModel) offerGoalResume() {
 }
 
 // sessionRecap renders the tail of a restored session as log lines, so the screen
-// shows the recent conversation "as if you never left".
+// shows the recent conversation "as if you never left": each message whole,
+// as it was on screen — clipped, the end of an answer is the part that went
+// missing.
 func (m *tuiModel) sessionRecap() []string {
-	const maxExchanges, maxFinalLines = 5, 10
+	const maxExchanges = 10
 	h := m.app.ag.History()
 	if len(h) == 0 {
 		return nil
@@ -329,8 +331,13 @@ func (m *tuiModel) sessionRecap() []string {
 	for _, msg := range h {
 		switch msg.Role {
 		case "user":
-			goal, _ := textutil.Clip(strings.ReplaceAll(agent.StripNotes(msg.Content), "\n", " "), 200)
-			out = append(out, cYou.Render("❯ ")+goal)
+			for i, l := range strings.Split(strings.TrimSpace(agent.StripNotes(msg.Content)), "\n") {
+				if i == 0 {
+					out = append(out, cYou.Render("❯ ")+l)
+				} else {
+					out = append(out, "  "+l)
+				}
+			}
 		case "assistant":
 			if strings.TrimSpace(msg.Content) == "" {
 				continue
@@ -341,11 +348,7 @@ func (m *tuiModel) sessionRecap() []string {
 			if w <= 0 {
 				w = 100
 			}
-			lines := strings.Split(strings.TrimRight(renderMarkdown(msg.Content, w), "\n"), "\n")
-			if len(lines) > maxFinalLines {
-				lines = append(lines[:maxFinalLines:maxFinalLines], cDim.Render("  …"))
-			}
-			out = append(out, lines...)
+			out = append(out, strings.Split(strings.TrimRight(renderMarkdown(msg.Content, w), "\n"), "\n")...)
 		}
 	}
 	return append(out, cDim.Render("  ── end of recap · continuing where you left off ──"), "")
@@ -1266,8 +1269,8 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.push(cDim.Render("  ↪ steering the running task — it lands on its next turn (/goal off to queue instead)"))
 				return m, nil
 			}
-			m.queued = append(m.queued, line) // type-ahead: run after the task
-			m.syncViewport()                  // show it pinned above the input
+			m.enqueue(line)  // type-ahead: run after the task
+			m.syncViewport() // show it pinned above the input
 			return m, nil
 		case "tab":
 			if strings.HasPrefix(m.input.Value(), "/") {
@@ -1411,6 +1414,17 @@ func (m *tuiModel) applyPendingMode() {
 	}
 }
 
+// enqueue puts a message typed while a task runs in the queue. One typed
+// right after another message joins it — they are one thought and go as one
+// task, and the queue shows them as one; a /command stays an entry of its own.
+func (m *tuiModel) enqueue(line string) {
+	if n := len(m.queued); n > 0 && !isCommandLine(line) && !isCommandLine(m.queued[n-1]) {
+		m.queued[n-1] += "\n\n" + line
+		return
+	}
+	m.queued = append(m.queued, line)
+}
+
 // sendNow is ctrl+x ctrl+s: stop the running task and go on with what was
 // typed for after it — the queue as it stands, what is in the input last —
 // at once, in order, so a queued /command still applies before the text
@@ -1432,7 +1446,7 @@ func (m *tuiModel) sendNow() (tea.Model, tea.Cmd) {
 	}
 	if s != "" {
 		m.recordInput(s)
-		m.queued = append(m.queued, s)
+		m.enqueue(s)
 		m.input.SetValue("")
 	}
 	m.syncViewport()

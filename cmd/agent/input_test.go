@@ -13,6 +13,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/textarea"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/ipsupport-llc/ipsupport-code/internal/llm"
 )
@@ -436,5 +437,21 @@ func TestQueueEntryIsOneRow(t *testing.T) {
 	}
 	if got := stripAnsi(strings.Join(m.queuedView(), "|")); !strings.Contains(got, "first ⏎ second") {
 		t.Fatalf("queue view = %q, want the join shown", got)
+	}
+}
+
+// The queue's header says how to send now or steer, on one row at any width.
+func TestQueueHeaderNamesTheKeys(t *testing.T) {
+	m, _ := runningTUI(t)
+	m.queued = []string{"test"}
+	for _, w := range []int{200, 100, 60, 30} {
+		m.width = w
+		h := stripAnsi(m.queuedView()[0])
+		if lipgloss.Width(h) > w {
+			t.Errorf("width %d: header is %d wide: %q", w, lipgloss.Width(h), h)
+		}
+		if w >= 60 && !(strings.Contains(h, "^X^S") || strings.Contains(h, "ctrl+x ctrl+s")) {
+			t.Errorf("width %d: header doesn't name the send-now keys: %q", w, h)
+		}
 	}
 }

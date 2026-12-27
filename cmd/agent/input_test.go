@@ -423,3 +423,18 @@ func TestRecapShowsWholeMessages(t *testing.T) {
 		}
 	}
 }
+
+// Each queue entry takes one row on screen, a joined one included: the space
+// kept for the queue counts entries.
+func TestQueueEntryIsOneRow(t *testing.T) {
+	m, _ := runningTUI(t)
+	m.queued = []string{"first\n\nsecond", "line one\nline two"}
+	for _, row := range m.queuedView() {
+		if strings.Contains(row, "\n") {
+			t.Fatalf("a queue row spans lines: %q", row)
+		}
+	}
+	if got := stripAnsi(strings.Join(m.queuedView(), "|")); !strings.Contains(got, "first ⏎ second") {
+		t.Fatalf("queue view = %q, want the join shown", got)
+	}
+}

@@ -319,7 +319,7 @@ func (m *tuiModel) offerGoalResume() {
 // as it was on screen — clipped, the end of an answer is the part that went
 // missing.
 func (m *tuiModel) sessionRecap() []string {
-	const maxExchanges = 10
+	const maxExchanges, maxAnswerLines = 10, 200
 	h := m.app.ag.History()
 	if len(h) == 0 {
 		return nil
@@ -348,7 +348,11 @@ func (m *tuiModel) sessionRecap() []string {
 			if w <= 0 {
 				w = 100
 			}
-			out = append(out, strings.Split(strings.TrimRight(renderMarkdown(msg.Content, w), "\n"), "\n")...)
+			lines := strings.Split(strings.TrimRight(renderMarkdown(msg.Content, w), "\n"), "\n")
+			if len(lines) > maxAnswerLines { // the end is the part to keep
+				lines = append([]string{cDim.Render(fmt.Sprintf("  … %d lines above", len(lines)-maxAnswerLines))}, lines[len(lines)-maxAnswerLines:]...)
+			}
+			out = append(out, lines...)
 		}
 	}
 	return append(out, cDim.Render("  ── end of recap · continuing where you left off ──"), "")
@@ -2862,7 +2866,14 @@ func (m *tuiModel) queuedView() []string {
 			out = append(out, cDim.Render(fmt.Sprintf("  … +%d more", len(m.queued)-max)))
 			break
 		}
-		out = append(out, cYou.Render("  ▹ ")+redactSecrets(q)) // NOT ⟳ — that's the live network-retry status; a queued item isn't retrying anything
+		// One row an entry, whatever it holds: viewportHeight counts entries,
+		// and a joined or multi-line message would push the input off screen.
+		w := m.width - 6
+		if w < 20 {
+			w = 74
+		}
+		line := oneLine(strings.ReplaceAll(redactSecrets(q), "\n\n", " ⏎ "), w)
+		out = append(out, cYou.Render("  ▹ ")+line) // NOT ⟳ — that's the live network-retry status; a queued item isn't retrying anything
 	}
 	return out
 }

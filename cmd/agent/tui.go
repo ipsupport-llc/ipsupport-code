@@ -2882,6 +2882,9 @@ func (m *tuiModel) queuedView() []string {
 // wording that fits on one row, since the space kept for the queue counts it
 // as one.
 func (m *tuiModel) queueHeader() string {
+	if m.state != stRunning || m.busyMsg != "" {
+		return "  queued:" // a prompt or panel has the keys, or no task to stop or steer
+	}
 	for _, h := range []string{
 		"  queued — runs after this · ↑ edit or drop the last · ctrl+x ctrl+s stop the task and send now · ctrl+x ctrl+x send into the task:",
 		"  queued · ↑ edit the last · ctrl+x ctrl+s send now · ctrl+x ctrl+x into the task:",

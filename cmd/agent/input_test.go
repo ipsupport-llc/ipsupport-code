@@ -455,3 +455,20 @@ func TestQueueHeaderNamesTheKeys(t *testing.T) {
 		}
 	}
 }
+
+// Where ctrl+x does nothing — an approval, a panel, a chore — the header
+// doesn't offer it.
+func TestQueueHeaderOnlyOffersLiveKeys(t *testing.T) {
+	for name, set := range map[string]func(*tuiModel){
+		"approval": func(m *tuiModel) { m.state = stApprove },
+		"config":   func(m *tuiModel) { m.state = stConfig },
+		"chore":    func(m *tuiModel) { m.busyMsg = "compacting" },
+	} {
+		m, _ := runningTUI(t)
+		m.width = 200
+		set(m)
+		if h := m.queueHeader(); strings.Contains(h, "ctrl+x") {
+			t.Errorf("%s: header offers dead keys: %q", name, h)
+		}
+	}
+}

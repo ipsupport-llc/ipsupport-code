@@ -3,6 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +20,8 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/ipsupport-llc/ipsupport-code/internal/llm"
 )
 
 // imagePasteSupported: reading an image off the clipboard is done on macOS.
@@ -64,9 +73,27 @@ var clipboardImage = func(dst string) (ok bool, err error) {
 	default:
 		return false, nil
 	}
-	// Best effort: an image sips can't scale goes as it is.
-	_ = exec.CommandContext(ctx, "sips", "-Z", strconv.Itoa(maxImageSide), dst).Run()
+	scaleDown(ctx, dst)
 	return true, nil
+}
+
+// scaleDown brings an image over maxImageSide down to it. Best effort, and
+// only with macOS's sips: an image that can't be scaled goes as it is. Its
+// size is checked first, since sips -Z would blow a small one up.
+func scaleDown(ctx context.Context, path string) {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	c, _, err := image.DecodeConfig(f)
+	f.Close()
+	if err != nil || max(c.Width, c.Height) <= maxImageSide {
+		return
+	}
+	_ = exec.CommandContext(ctx, "sips", "-Z", strconv.Itoa(maxImageSide), path).Run()
 }
 
 // imageKeep is how long pasted images stay in the state directory.
@@ -99,21 +126,11 @@ func (m *tuiModel) pasteImage() tea.Cmd {
 	if !imagePasteSupported {
 		return nil
 	}
-	dir := m.app.statePath("images")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	n, path, err := m.newImageFile()
+	if err != nil {
 		m.push(cErr.Render("  can't paste the image: " + err.Error()))
 		return func() tea.Msg { return nil }
 	}
-	pruneImages(dir, time.Now().Add(-imageKeep))
-	if m.imageN == 0 {
-		// Numbers go on from the images still kept, so a prompt recalled from
-		// an earlier run can't name this run's image by the same number.
-		m.imageN = lastImageNumber(dir)
-	}
-	m.imageN++
-	// The time in the name keeps another window on the same workspace, which
-	// numbers its own pastes, from writing over this file.
-	n, path := m.imageN, filepath.Join(dir, fmt.Sprintf("%d-%d.png", m.imageN, time.Now().UnixNano()))
 	return func() tea.Msg {
 		ok, err := clipboardImage(path)
 		if !ok {
@@ -126,6 +143,96 @@ func (m *tuiModel) pasteImage() tea.Cmd {
 		return msg
 	}
 }
+
+// newImageFile takes the next image number and names the file for it.
+func (m *tuiModel) newImageFile() (n int, path string, err error) {
+	dir := m.app.statePath("images")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, "", err
+	}
+	pruneImages(dir, time.Now().Add(-imageKeep))
+	if m.imageN == 0 {
+		// Numbers go on from the images still kept, so a prompt recalled from
+		// an earlier run can't name this run's image by the same number.
+		m.imageN = lastImageNumber(dir)
+	}
+	m.imageN++
+	// The time in the name keeps another window on the same workspace, which
+	// numbers its own pastes, from writing over this file.
+	return m.imageN, filepath.Join(dir, fmt.Sprintf("%d-%d.png", m.imageN, time.Now().UnixNano())), nil
+}
+
+// pasteImagePath is a paste that is the path of an image file — what a
+// terminal inserts for a screenshot dragged or pasted into it. The file is
+// copied, since macOS keeps a fresh screenshot in a temporary place and soon
+// removes it, and imagePasted puts its mark in. nil when the paste is
+// anything else, so it goes in as text.
+func (m *tuiModel) pasteImagePath(k tea.KeyMsg) tea.Cmd {
+	if !k.Paste {
+		return nil
+	}
+	text := string(k.Runes)
+	src := imagePath(text)
+	if src == "" {
+		return nil
+	}
+	n, dst, err := m.newImageFile()
+	if err != nil {
+		return nil
+	}
+	return func() tea.Msg {
+		data, err := os.ReadFile(src)
+		if err == nil {
+			err = os.WriteFile(dst, data, 0o600)
+		}
+		if err != nil {
+			os.Remove(dst)
+			return imagePastedMsg{text: text} // the path as it came
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		scaleDown(ctx, dst)
+		return imagePastedMsg{n: n, path: dst, ok: true}
+	}
+}
+
+// imagePath is the image file text names, "" when text isn't just the
+// absolute path of one: bare, quoted, with a shell's backslash escapes, or a
+// file:// URL. What the file holds decides, not its name.
+func imagePath(text string) string {
+	p := strings.Trim(text, " \r\n\t")
+	if strings.ContainsAny(p, "\r\n") {
+		return ""
+	}
+	if u, err := url.Parse(p); err == nil && u.Scheme == "file" {
+		p = u.Path
+	} else if len(p) > 1 && (p[0] == '\'' || p[0] == '"') && p[len(p)-1] == p[0] {
+		p = p[1 : len(p)-1]
+	} else if runtime.GOOS != "windows" { // there "\\" separates directories
+		p = shellEscape.ReplaceAllString(p, "$1")
+	}
+	if !filepath.IsAbs(p) {
+		return ""
+	}
+	fi, err := os.Stat(p)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > llm.MaxImageBytes {
+		return ""
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(f, head)
+	switch http.DetectContentType(head[:n]) {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return p
+	}
+	return ""
+}
+
+var shellEscape = regexp.MustCompile(`\\(.)`)
 
 // imagePasted lands a clipboard read: the mark goes in, or the reason it
 // can't, or — no image there — the clipboard's text as a plain ctrl+v.

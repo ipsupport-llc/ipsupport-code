@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -469,6 +471,66 @@ func TestQueueHeaderOnlyOffersLiveKeys(t *testing.T) {
 		set(m)
 		if h := m.queueHeader(); strings.Contains(h, "ctrl+x") {
 			t.Errorf("%s: header offers dead keys: %q", name, h)
+		}
+	}
+}
+
+// A pasted path of an image file — as terminals write a dragged screenshot —
+// becomes a mark, and the image outlives the temporary file.
+func TestPastedImagePathBecomesAMark(t *testing.T) {
+	const png = "\x89PNG\r\n\x1a\nrest"
+	// macOS puts a narrow no-break space before AM, which terminals don't escape.
+	src := filepath.Join(t.TempDir(), "Screenshot 2026-12-27 at 3.22.12\u202fAM.png")
+	forms := map[string]string{
+		"quoted": "'" + src + "'",
+		"url":    (&url.URL{Scheme: "file", Path: filepath.ToSlash(src)}).String(),
+	}
+	if runtime.GOOS != "windows" {
+		forms["escaped"] = strings.ReplaceAll(src, " ", "\\ ") + " "
+	} else {
+		delete(forms, "url") // a drive letter needs its own form
+	}
+	for name, text := range forms {
+		for _, running := range []bool{false, true} {
+			if err := os.WriteFile(src, []byte(png), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			m := idleTUI(t)
+			if running {
+				m, _ = runningTUI(t)
+			}
+			_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text), Paste: true})
+			if cmd == nil {
+				t.Fatalf("%s: the paste wasn't taken as an image", name)
+			}
+			msg, ok := cmd().(imagePastedMsg)
+			if !ok {
+				t.Fatalf("%s: no imagePastedMsg", name)
+			}
+			os.Remove(src)
+			m.imagePasted(msg)
+			if m.input.Value() != "[image #1]" {
+				t.Fatalf("%s: input = %q", name, m.input.Value())
+			}
+			if data, err := os.ReadFile(m.images[1]); err != nil || string(data) != png {
+				t.Fatalf("%s: kept image = %q, %v", name, data, err)
+			}
+		}
+	}
+}
+
+// Anything but the path of a real image goes in as the text it is.
+func TestOtherPastesStayText(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "notes.png")
+	os.WriteFile(fake, []byte("just text"), 0o600)
+	real := filepath.Join(dir, "a.png")
+	os.WriteFile(real, []byte("\x89PNG\r\n\x1a\nrest"), 0o600)
+	for _, text := range []string{fake, filepath.Join(dir, "gone.png"), dir, "a.png", "look at " + real, real + "\n" + real, "// comment"} {
+		m := idleTUI(t)
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text), Paste: true})
+		if got := m.input.Value(); got != text || len(m.images) != 0 {
+			t.Errorf("pasted %q, input = %q", text, got)
 		}
 	}
 }

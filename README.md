@@ -984,7 +984,8 @@ line again goes through.
 
 **Screenshots.** On macOS, **ctrl+v** with an image on the clipboard (e.g. after
 ⌃⇧⌘4) puts `[image #1]` in the input, and the message that carries the mark sends
-the image with it. The model has to take images. The image goes with that task
+the image with it. An image file dragged into the window, or pasted as its path,
+does the same on any system. The model has to take images. The image goes with that task
 only; the session keeps the text.
 
 **History.** With an empty input, **↑ / ↓** recall previous messages to re-run or

@@ -1203,7 +1203,7 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if cmd := m.pasteImagePath(k); cmd != nil {
+		if cmd, ok := m.pasteImagePath(k); ok {
 			return m, cmd
 		}
 		if k.String() == "ctrl+v" {
@@ -1315,7 +1315,7 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	default: // idle
-		if cmd := m.pasteImagePath(k); cmd != nil {
+		if cmd, ok := m.pasteImagePath(k); ok {
 			return m, cmd
 		}
 		if k.String() == "ctrl+v" {

@@ -93,7 +93,13 @@ func scaleDown(ctx context.Context, path string) {
 	if err != nil || max(c.Width, c.Height) <= maxImageSide {
 		return
 	}
-	_ = exec.CommandContext(ctx, "sips", "-Z", strconv.Itoa(maxImageSide), path).Run()
+	// Into a file beside it, then renamed over: a task sent meanwhile reads
+	// the whole old image or the whole new one.
+	tmp := path + ".tmp"
+	defer os.Remove(tmp)
+	if exec.CommandContext(ctx, "sips", "-Z", strconv.Itoa(maxImageSide), path, "--out", tmp).Run() == nil {
+		_ = os.Rename(tmp, path)
+	}
 }
 
 // imageKeep is how long pasted images stay in the state directory.
@@ -165,74 +171,99 @@ func (m *tuiModel) newImageFile() (n int, path string, err error) {
 // pasteImagePath is a paste that is the path of an image file — what a
 // terminal inserts for a screenshot dragged or pasted into it. The file is
 // copied, since macOS keeps a fresh screenshot in a temporary place and soon
-// removes it, and imagePasted puts its mark in. nil when the paste is
-// anything else, so it goes in as text.
-func (m *tuiModel) pasteImagePath(k tea.KeyMsg) tea.Cmd {
+// removes it, and its mark goes in at once, so quick pastes keep their order
+// and an Enter right after carries the image; only scaling is left to the
+// command. ok is false when the paste is anything else, so it goes in as text.
+func (m *tuiModel) pasteImagePath(k tea.KeyMsg) (cmd tea.Cmd, ok bool) {
 	if !k.Paste {
-		return nil
+		return nil, false
 	}
-	text := string(k.Runes)
-	src := imagePath(text)
+	src := imagePath(string(k.Runes))
 	if src == "" {
-		return nil
+		return nil, false
 	}
 	n, dst, err := m.newImageFile()
 	if err != nil {
-		return nil
+		return nil, false
 	}
+	data, err := os.ReadFile(src)
+	if err == nil {
+		err = os.WriteFile(dst, data, 0o600)
+	}
+	if err != nil {
+		os.Remove(dst)
+		return nil, false
+	}
+	m.imagePasted(imagePastedMsg{n: n, path: dst, ok: true})
 	return func() tea.Msg {
-		data, err := os.ReadFile(src)
-		if err == nil {
-			err = os.WriteFile(dst, data, 0o600)
-		}
-		if err != nil {
-			os.Remove(dst)
-			return imagePastedMsg{text: text} // the path as it came
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		scaleDown(ctx, dst)
-		return imagePastedMsg{n: n, path: dst, ok: true}
-	}
+		return nil
+	}, true
 }
 
 // imagePath is the image file text names, "" when text isn't just the
-// absolute path of one: bare, quoted, with a shell's backslash escapes, or a
-// file:// URL. What the file holds decides, not its name.
+// absolute path of one. What the file holds decides, not its name.
 func imagePath(text string) string {
+	for _, p := range pathForms(text, runtime.GOOS == "windows") {
+		if filepath.IsAbs(p) && isImageFile(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// pathForms is the paths a pasted text may mean: as it is, which comes first
+// since a backslash or quote can be part of a file's name, then as a file://
+// URL, unquoted, or without a shell's backslash escapes.
+func pathForms(text string, windows bool) []string {
 	p := strings.Trim(text, " \r\n\t")
-	if strings.ContainsAny(p, "\r\n") {
-		return ""
+	if p == "" || strings.ContainsAny(p, "\r\n") {
+		return nil
 	}
+	forms := []string{p}
 	if u, err := url.Parse(p); err == nil && u.Scheme == "file" {
-		p = u.Path
-	} else if len(p) > 1 && (p[0] == '\'' || p[0] == '"') && p[len(p)-1] == p[0] {
-		p = p[1 : len(p)-1]
-	} else if runtime.GOOS != "windows" { // there "\\" separates directories
-		p = shellEscape.ReplaceAllString(p, "$1")
+		up := u.Path
+		if windows && driveURLPath.MatchString(up) {
+			up = up[1:] // file:///C:/x has the path /C:/x
+		}
+		return append(forms, up)
 	}
-	if !filepath.IsAbs(p) {
-		return ""
+	if len(p) > 1 && (p[0] == '\'' || p[0] == '"') && p[len(p)-1] == p[0] {
+		return append(forms, p[1:len(p)-1])
 	}
-	fi, err := os.Stat(p)
+	if !windows { // there "\\" separates directories
+		forms = append(forms, shellEscape.ReplaceAllString(p, "$1"))
+	}
+	return forms
+}
+
+var (
+	shellEscape  = regexp.MustCompile(`\\(.)`)
+	driveURLPath = regexp.MustCompile(`^/[A-Za-z]:/`)
+)
+
+// isImageFile reports whether path is a regular file holding an image a
+// message can carry.
+func isImageFile(path string) bool {
+	fi, err := os.Stat(path)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() > llm.MaxImageBytes {
-		return ""
+		return false
 	}
-	f, err := os.Open(p)
+	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return false
 	}
 	defer f.Close()
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(f, head)
 	switch http.DetectContentType(head[:n]) {
 	case "image/png", "image/jpeg", "image/gif", "image/webp":
-		return p
+		return true
 	}
-	return ""
+	return false
 }
-
-var shellEscape = regexp.MustCompile(`\\(.)`)
 
 // imagePasted lands a clipboard read: the mark goes in, or the reason it
 // can't, or — no image there — the clipboard's text as a plain ctrl+v.

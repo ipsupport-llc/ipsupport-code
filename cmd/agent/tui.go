@@ -80,17 +80,18 @@ type tuiModel struct {
 	// strings.Builder (not a plain string) specifically so appending a new
 	// line in push() is amortized O(1) instead of reallocating+copying the
 	// WHOLE accumulated log on every "+=" (strings are immutable in Go).
-	queued        []string // pending user messages (tasks + /commands), drained in order
-	steer         []string // /btw asides for the current run — pinned above the input, not in scrollback; cleared when the task ends
-	histIdx       int      // recall cursor into app.promptHist; == len means "not browsing"
-	histDraft     string   // in-progress input saved when history browsing begins
-	pendingMode   *mode    // the last mode chosen via shift+tab mid-task — the base the next press cycles from; what applies is app.queuedMode
-	taskDoneAway  bool     // a task finished while a modal panel was open over it; finalize on panel close
-	planTask      bool     // the running task started in plan mode → offer accept-plan when it finishes
-	taskCancelled bool     // the running task was cancelled by esc → don't offer accept-plan
-	epoch         int64    // current run's epoch (mirrors app.taskEpoch) — stale taskDoneMsgs are ignored
-	searchQuery   string   // Ctrl+R reverse-search query (stHistSearch)
-	searchIdx     int      // index into app.promptHist of the current match; -1 = none
+	queued        []string  // pending user messages (tasks + /commands), drained in order
+	steer         []string  // /btw asides for the current run — pinned above the input, not in scrollback; cleared when the task ends
+	histIdx       int       // recall cursor into app.promptHist; == len means "not browsing"
+	histDraft     string    // in-progress input saved when history browsing begins
+	pendingMode   *mode     // the last mode chosen via shift+tab mid-task — the base the next press cycles from; what applies is app.queuedMode
+	taskDoneAway  bool      // a task finished while a modal panel was open over it; finalize on panel close
+	planTask      bool      // the running task started in plan mode → offer accept-plan when it finishes
+	taskCancelled bool      // the running task was cancelled by esc → don't offer accept-plan
+	typo          typoGuard // holds back a mistyped /command once
+	epoch         int64     // current run's epoch (mirrors app.taskEpoch) — stale taskDoneMsgs are ignored
+	searchQuery   string    // Ctrl+R reverse-search query (stHistSearch)
+	searchIdx     int       // index into app.promptHist of the current match; -1 = none
 	pending       *approvalReq
 	preApprove    uiState         // state being interrupted when stApprove was entered — stRunning normally, or stIdle when a background job's approval is answered via ↑ while idle; restored when the approval is resolved
 	approveChoice bool            // selected Yes(true)/No(false) while answering an approval
@@ -1231,8 +1232,12 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if line == "" {
 				return m, nil
 			}
-			m.input.SetValue("")
 			m.recordInput(line)
+			if hint := m.typo.check(line); hint != "" {
+				m.push(cDim.Render("  " + hint))
+				return m, nil // the line stays in the input
+			}
+			m.input.SetValue("")
 			if isCommandLine(line) {
 				return m.commandWhileBusy(line)
 			}
@@ -1293,8 +1298,12 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if line == "" {
 				return m, nil // empty Enter is a no-op (shell is `!` or /shell)
 			}
-			m.input.SetValue("")
 			m.recordInput(line)
+			if hint := m.typo.check(line); hint != "" {
+				m.push(cDim.Render("  " + hint))
+				return m, nil // the line stays in the input
+			}
+			m.input.SetValue("")
 			return m.submit(line)
 		case "tab":
 			switch {
@@ -1596,10 +1605,10 @@ func (m *tuiModel) drainQueue() (tea.Model, tea.Cmd) {
 	return m, m.input.Focus()
 }
 
-// isCommandLine reports whether a queued message is a slash-command or bang-shell,
-// not a task to run through the agent.
+// isCommandLine reports whether a queued message is one of our /commands or a
+// bang-shell, not a task to run through the agent.
 func isCommandLine(s string) bool {
-	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, "!")
+	return isCommand(s) || strings.HasPrefix(s, "!")
 }
 
 func (m *tuiModel) submit(line string) (tea.Model, tea.Cmd) {
@@ -1608,7 +1617,7 @@ func (m *tuiModel) submit(line string) (tea.Model, tea.Cmd) {
 		return m.runCommand("/shell")
 	case strings.HasPrefix(line, "!"): // !cmd — run one shell command
 		return m, m.runShellCmd(strings.TrimPrefix(line, "!"))
-	case strings.HasPrefix(line, "/"):
+	case isCommand(line):
 		return m.runCommand(line)
 	}
 	m.push(cYou.Render("❯ ") + line)

@@ -688,6 +688,7 @@ type app struct {
 	skills    *skill.Store
 	reader    *bufio.Reader
 	stdin     *stdinOwner // the sole owner of reader's actual reads (see stdinOwner)
+	typo      typoGuard   // the REPL's: holds back a mistyped /command once
 
 	fileTracer trace.Tracer  // JSONL dataset
 	uiTracer   trace.Tracer  // live TUI (nil in plain mode)
@@ -5121,11 +5122,15 @@ func (a *app) repl(ctx context.Context) {
 			a.runShell(ctx)
 		case strings.HasPrefix(line, "!"):
 			a.runShellLine(ctx, strings.TrimPrefix(line, "!"))
-		case strings.HasPrefix(line, "/"):
+		case isCommand(line):
 			if a.command(ctx, line) {
 				return
 			}
 		default:
+			if hint := a.typo.check(line); hint != "" {
+				fmt.Println(hint)
+				continue
+			}
 			a.runOne(ctx, line)
 		}
 	}

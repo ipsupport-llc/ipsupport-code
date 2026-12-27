@@ -1303,7 +1303,7 @@ func changedFiles(msgs []llm.Message, reg *tool.Registry, done bool) []string {
 	for i, m := range msgs {
 		for j, tc := range m.ToolCalls {
 			rc := resolveCall(reg, tc)
-			if rc.refuse != "" || rc.tool != "file" || (done && rc.action == "") {
+			if rc.refuse != "" || rc.tool != "file" {
 				continue
 			}
 			switch rc.action {

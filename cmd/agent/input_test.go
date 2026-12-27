@@ -321,3 +321,13 @@ func TestImageCannotSteer(t *testing.T) {
 		t.Fatalf("steer = %q, input = %q — want refused, draft kept", m.steer, m.input.Value())
 	}
 }
+
+// A line that goes still lands in the prompt history.
+func TestSentLineIsRecorded(t *testing.T) {
+	m := idleTUI(t)
+	m.input.SetValue("fix the build")
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if !slices.Contains(m.app.promptHist, "fix the build") {
+		t.Fatalf("history = %q", m.app.promptHist)
+	}
+}

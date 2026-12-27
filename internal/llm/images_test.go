@@ -133,3 +133,24 @@ func TestWithoutImages(t *testing.T) {
 		t.Fatal("WithoutImages changed the messages it was given")
 	}
 }
+
+// A server that reports no usage leaves the client its own estimate; a big
+// screenshot must not read as hundreds of thousands of tokens there.
+func TestNoUsageEstimateWithAnImage(t *testing.T) {
+	big := filepath.Join(t.TempDir(), "big.png")
+	os.WriteFile(big, append(append([]byte(nil), tinyPNG...), make([]byte, 3<<20)...), 0o600)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+	c := NewOpenAIClient(config.LLM{BaseURL: srv.URL, Model: "test"})
+	m := User("look")
+	m.Images = []string{big}
+	if _, err := c.Chat(context.Background(), []Message{m}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Context(); got > imageTokenGuess+1000 {
+		t.Fatalf("estimated prompt = %d tokens for one image and a word", got)
+	}
+}

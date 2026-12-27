@@ -5123,6 +5123,12 @@ func (a *app) repl(ctx context.Context) {
 		if line == "" {
 			continue
 		}
+		if !isCommand(line) {
+			if hint := a.typo.check(line); hint != "" {
+				fmt.Println(hint) // held back, and kept out of the history
+				continue
+			}
+		}
 		a.addPromptHist(line) // persist for /history + the TUI's ↑ recall
 		switch {
 		case line == "!":
@@ -5134,10 +5140,6 @@ func (a *app) repl(ctx context.Context) {
 				return
 			}
 		default:
-			if hint := a.typo.check(line); hint != "" {
-				fmt.Println(hint)
-				continue
-			}
 			a.runOne(ctx, line)
 		}
 	}

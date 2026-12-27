@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"os"
@@ -227,6 +228,9 @@ func stubClipboard(t *testing.T, img []byte, err error) {
 		}
 		return true, os.WriteFile(dst, img, 0o600)
 	}
+	oldText := clipboardText
+	t.Cleanup(func() { clipboardText = oldText })
+	clipboardText = func() (string, error) { return "copied text", nil }
 }
 
 // ctrlV presses ctrl+v and lands the clipboard read the way the program does.
@@ -271,7 +275,7 @@ func TestImageNumbersGoOn(t *testing.T) {
 	m := idleTUI(t)
 	dir := m.app.statePath("images")
 	os.MkdirAll(dir, 0o700)
-	os.WriteFile(filepath.Join(dir, "41.png"), []byte("old"), 0o600)
+	os.WriteFile(filepath.Join(dir, "41-1700000000.png"), []byte("old"), 0o600)
 	ctrlV(t, m)
 	if got := m.input.Value(); got != "[image #42]" {
 		t.Fatalf("input = %q, want the number after the kept 41", got)
@@ -291,6 +295,9 @@ func TestCtrlVWithoutAnImage(t *testing.T) {
 	ctrlV(t, m)
 	if len(m.images) != 0 || strings.Contains(strings.Join(m.history, "\n"), "can't paste") {
 		t.Fatalf("no image on the clipboard: images = %v, log %q", m.images, m.history)
+	}
+	if got := m.input.Value(); got != "copied text" {
+		t.Fatalf("with text on the clipboard ctrl+v put %q in the input, want the text", got)
 	}
 	stubClipboard(t, nil, errors.New("osascript: boom"))
 	m = idleTUI(t)
@@ -329,5 +336,54 @@ func TestSentLineIsRecorded(t *testing.T) {
 	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
 	if !slices.Contains(m.app.promptHist, "fix the build") {
 		t.Fatalf("history = %q", m.app.promptHist)
+	}
+}
+
+// ctrl+x ctrl+s with only commands typed leaves the task running.
+func TestCtrlXCtrlSWithOnlyCommands(t *testing.T) {
+	m, cancelled := runningTUI(t)
+	m.queued = []string{"/manual"}
+	m.input.SetValue("/status")
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlS})
+	if *cancelled || m.input.Value() != "/status" || len(m.queued) != 1 {
+		t.Fatalf("cancelled = %v, input = %q, queue = %q", *cancelled, m.input.Value(), m.queued)
+	}
+}
+
+// Any key between ctrl+x and its second key disarms it.
+func TestCtrlXIsAnsweredByTheNextKeyOnly(t *testing.T) {
+	m, cancelled := runningTUI(t)
+	m.queued = []string{"queued"}
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlX})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlU})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlS})
+	if *cancelled {
+		t.Fatal("ctrl+x, ctrl+u, ctrl+s stopped the task")
+	}
+}
+
+// Enter on "/steer … [image #N]" while a task runs keeps the draft.
+func TestSteerWithAnImageKeepsTheDraft(t *testing.T) {
+	stubClipboard(t, []byte("png bytes"), nil)
+	m, _ := runningTUI(t)
+	m.input.SetValue("/steer look at ")
+	m.input.CursorEnd()
+	ctrlV(t, m)
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if got := m.input.Value(); got != "/steer look at [image #1]" || len(m.steer) != 0 {
+		t.Fatalf("input = %q, steer = %q", got, m.steer)
+	}
+}
+
+// The plain REPL keeps a held-back typo out of the prompt history too.
+func TestREPLTypoIsNotRecorded(t *testing.T) {
+	a := wiredApp(t)
+	a.stdin = newStdinOwner(bufio.NewReader(strings.NewReader("/ia key openai sk-secret\n")))
+	a.repl(context.Background())
+	for _, h := range a.promptHist {
+		if strings.Contains(h, "sk-secret") {
+			t.Fatalf("the held line went into the history: %q", h)
+		}
 	}
 }

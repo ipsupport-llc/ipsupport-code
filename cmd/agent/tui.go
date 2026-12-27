@@ -951,6 +951,9 @@ func insertedText(k tea.KeyMsg) (string, bool) {
 }
 
 func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.chordX && k.String() != "ctrl+s" && k.String() != "ctrl+x" {
+		m.chordX = false // ctrl+x is answered by the very next key or not at all
+	}
 	switch k.String() {
 	case "ctrl+c":
 		return m, tea.Quit
@@ -1238,6 +1241,14 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.push(cDim.Render("  " + hint))
 				return m, nil // the line stays in the input, and out of the history
 			}
+			// A steer note is text: one that marks an image is refused here,
+			// before the draft is cleared, whether /steer or a standing goal's.
+			if name, rest := splitCommand(line); name == "/steer" && !m.steerable(rest) {
+				return m, nil
+			}
+			if !isCommandLine(line) && m.app.goalSnapshot().Text != "" && !m.steerable(line) {
+				return m, nil
+			}
 			m.recordInput(line)
 			m.input.SetValue("")
 			if isCommandLine(line) {
@@ -1250,10 +1261,6 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// goal to finish is the opposite of what you meant. Without a goal,
 			// queueing is right: the task will end and yours is next.
 			if m.app.goalSnapshot().Text != "" {
-				if !m.steerable(line) {
-					m.input.SetValue(line) // keep the draft
-					return m, nil
-				}
 				m.addSteer(line)
 				m.push(cYou.Render("❯ ") + line)
 				m.push(cDim.Render("  ↪ steering the running task — it lands on its next turn (/goal off to queue instead)"))
@@ -1409,18 +1416,24 @@ func (m *tuiModel) applyPendingMode() {
 // at once, in order, so a queued /command still applies before the text
 // that follows it.
 func (m *tuiModel) sendNow() (tea.Model, tea.Cmd) {
-	if s := strings.TrimSpace(m.input.Value()); s != "" {
+	s := strings.TrimSpace(m.input.Value())
+	if s != "" {
 		if hint := m.typo.check(s); hint != "" {
 			m.push(cDim.Render("  " + hint))
 			return m, nil
 		}
+	}
+	// Stopping the task is for a message to go instead; commands alone wait
+	// their turn as they would have.
+	isText := func(q string) bool { return !isCommandLine(q) }
+	if !slices.ContainsFunc(m.queued, isText) && (s == "" || isCommandLine(s)) {
+		m.push(cDim.Render("  no message typed to send — esc stops the task"))
+		return m, nil
+	}
+	if s != "" {
 		m.recordInput(s)
 		m.queued = append(m.queued, s)
 		m.input.SetValue("")
-	}
-	if len(m.queued) == 0 {
-		m.push(cDim.Render("  nothing typed to send — esc stops the task"))
-		return m, nil
 	}
 	m.syncViewport()
 	return m.cancelRun()
@@ -1476,7 +1489,7 @@ func (m *tuiModel) steerable(text string) bool {
 	if len(m.imagesIn(text)) == 0 {
 		return true
 	}
-	m.push(cDim.Render("  an image can't go into a running task — ctrl+x ctrl+s stops it and sends this now"))
+	m.push(cDim.Render("  an image can't go into a running task — send it as a plain message: Enter queues it, ctrl+x ctrl+s sends it now"))
 	return false
 }
 

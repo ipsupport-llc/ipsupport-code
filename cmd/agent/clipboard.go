@@ -72,12 +72,23 @@ var clipboardImage = func(dst string) (ok bool, err error) {
 // imageKeep is how long pasted images stay in the state directory.
 const imageKeep = 7 * 24 * time.Hour
 
-// imagePastedMsg is a clipboard read finished: n is the image's number.
+// imagePastedMsg is a clipboard read finished: n is the image's number; text
+// is the clipboard's text when it held no image.
 type imagePastedMsg struct {
 	n    int
 	path string
 	ok   bool
+	text string
 	err  error
+}
+
+// clipboardText is the clipboard's text (macOS). A variable for tests.
+var clipboardText = func() (string, error) {
+	out, err := exec.Command("pbpaste").Output()
+	if err != nil {
+		return "", fmt.Errorf("reading the clipboard: %w", err)
+	}
+	return string(out), nil
 }
 
 // pasteImage is ctrl+v on macOS: the clipboard is read off the UI goroutine
@@ -93,20 +104,26 @@ func (m *tuiModel) pasteImage() tea.Cmd {
 		m.push(cErr.Render("  can't paste the image: " + err.Error()))
 		return func() tea.Msg { return nil }
 	}
+	pruneImages(dir, time.Now().Add(-imageKeep))
 	if m.imageN == 0 {
 		// Numbers go on from the images still kept, so a prompt recalled from
 		// an earlier run can't name this run's image by the same number.
-		pruneImages(dir, time.Now().Add(-imageKeep))
 		m.imageN = lastImageNumber(dir)
 	}
 	m.imageN++
-	n, path := m.imageN, filepath.Join(dir, fmt.Sprintf("%d.png", m.imageN))
+	// The time in the name keeps another window on the same workspace, which
+	// numbers its own pastes, from writing over this file.
+	n, path := m.imageN, filepath.Join(dir, fmt.Sprintf("%d-%d.png", m.imageN, time.Now().UnixNano()))
 	return func() tea.Msg {
 		ok, err := clipboardImage(path)
 		if !ok {
 			os.Remove(path)
 		}
-		return imagePastedMsg{n: n, path: path, ok: ok, err: err}
+		msg := imagePastedMsg{n: n, path: path, ok: ok, err: err}
+		if !ok && err == nil {
+			msg.text, msg.err = clipboardText()
+		}
+		return msg
 	}
 }
 
@@ -118,9 +135,8 @@ func (m *tuiModel) imagePasted(msg imagePastedMsg) (tea.Model, tea.Cmd) {
 		m.push(cErr.Render("  can't paste the image: " + msg.err.Error()))
 		return m, nil
 	case !msg.ok:
-		var cmd tea.Cmd
-		m.input, cmd = m.input.Update(tea.KeyMsg{Type: tea.KeyCtrlV})
-		return m, cmd
+		m.input.InsertString(msg.text)
+		return m, nil
 	}
 	if m.images == nil {
 		m.images = map[int]string{}
@@ -130,12 +146,13 @@ func (m *tuiModel) imagePasted(msg imagePastedMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// lastImageNumber is the highest N of the N.png files in dir.
+// lastImageNumber is the highest N of the N-….png files in dir.
 func lastImageNumber(dir string) int {
 	entries, _ := os.ReadDir(dir)
 	last := 0
 	for _, e := range entries {
-		if n, err := strconv.Atoi(strings.TrimSuffix(e.Name(), ".png")); err == nil && n > last {
+		num, _, _ := strings.Cut(strings.TrimSuffix(e.Name(), ".png"), "-")
+		if n, err := strconv.Atoi(num); err == nil && n > last {
 			last = n
 		}
 	}

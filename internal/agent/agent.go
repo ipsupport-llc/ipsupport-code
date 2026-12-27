@@ -1141,7 +1141,7 @@ func trimPlaceholder(content string) string {
 // stopNote describes a run that stopped before a clean answer, so the next turn
 // ("continue") has context — the edits/output are already on disk/screen. Covers
 // the user's cancel and any mid-run failure (runaway cap, transport error).
-func stopNote(msgs []llm.Message, cancelled bool, err error) string {
+func stopNote(msgs []llm.Message, cancelled bool, err error, reg *tool.Registry) string {
 	var did []string
 	for _, m := range msgs {
 		if m.Role == "assistant" {
@@ -1160,8 +1160,31 @@ func stopNote(msgs []llm.Message, cancelled bool, err error) string {
 	if len(did) > 8 {
 		did = did[len(did)-8:]
 	}
-	return "(" + reason + ". Work so far used: " + strings.Join(did, ", ") +
-		". Those changes/outputs are kept — say 'continue' or what to do next.)"
+	note := "(" + reason + ". Work so far used: " + strings.Join(did, ", ")
+	if files := changedFiles(msgs, reg); len(files) > 0 {
+		if len(files) > maxStopFiles {
+			files = append(files[:maxStopFiles:maxStopFiles], fmt.Sprintf("%d more", len(files)-maxStopFiles))
+		}
+		note += "; files changed: " + strings.Join(files, ", ")
+	}
+	return note + ". Those changes/outputs are kept — say 'continue' or what to do next.)"
+}
+
+// maxStopFiles is how many changed files a stop note names.
+const maxStopFiles = 20
+
+// maxLastWords is how much of the model's last text a stopped run keeps.
+const maxLastWords = 2000
+
+// lastWords is the model's last text in a run's messages — where it had got
+// to when the run stopped — its end kept when long. "" when it said nothing.
+func lastWords(run []llm.Message) string {
+	for i := len(run) - 1; i >= 0; i-- {
+		if m := run[i]; m.Role == "assistant" && strings.TrimSpace(m.Content) != "" {
+			return textutil.Tail(strings.TrimSpace(m.Content), maxLastWords)
+		}
+	}
+	return ""
 }
 
 // Detach orphans the agent: its emit and remember become no-ops, so a wedged
@@ -1269,9 +1292,36 @@ func steersDigest(msgs []llm.Message) string {
 // reg, when given, recovers a missing or garbled action the way execOne did
 // before running the call ({"action":"touch x"} on run ran as shell), so the
 // digest names what ran rather than what the model typed.
-func actionsDigest(msgs []llm.Message, reg *tool.Registry) string {
+// changedFiles is the files the run's tool calls wrote or edited, in the
+// order first touched — not reads, and not a write plan or read-only mode
+// refused.
+func changedFiles(msgs []llm.Message, reg *tool.Registry) []string {
 	var files []string
-	seenFile := map[string]bool{}
+	seen := map[string]bool{}
+	for i, m := range msgs {
+		for j, tc := range m.ToolCalls {
+			rc := resolveCall(reg, tc)
+			if rc.refuse != "" || rc.tool != "file" {
+				continue
+			}
+			switch rc.action {
+			case "read", "list", "find", "search":
+				continue // read-only — not something the next task needs to be told "already happened"
+			}
+			if k := i + 1 + j; k < len(msgs) && msgs[k].Role == "tool" && strings.Contains(firstLine(msgs[k].Content), "was NOT run") {
+				continue // refused by plan or read-only mode: nothing was touched
+			}
+			if p, _ := rc.params["path"].(string); p != "" && !seen[p] {
+				seen[p] = true
+				files = append(files, p)
+			}
+		}
+	}
+	return files
+}
+
+func actionsDigest(msgs []llm.Message, reg *tool.Registry) string {
+	files := changedFiles(msgs, reg)
 	// First-seen order (cmdOrder), latest-seen outcome (cmdEntry, overwritten on
 	// each repeat): a command retried later in the SAME task — e.g. it failed,
 	// got fixed, then succeeded — must be recorded with its LATEST result, not
@@ -1289,19 +1339,8 @@ func actionsDigest(msgs []llm.Message, reg *tool.Registry) string {
 			if rc.refuse != "" {
 				continue // not run: a required parameter was missing
 			}
-			action, params := rc.action, rc.params
+			params := rc.params
 			switch rc.tool {
-			case "file":
-				if action == "read" || action == "list" || action == "find" || action == "search" {
-					continue // read-only — not something the next task needs to be told "already happened"
-				}
-				if k := i + 1 + j; k < len(msgs) && msgs[k].Role == "tool" && strings.Contains(firstLine(msgs[k].Content), "was NOT run") {
-					continue // refused by plan or read-only mode: nothing was touched
-				}
-				if p, _ := params["path"].(string); p != "" && !seenFile[p] {
-					seenFile[p] = true
-					files = append(files, p)
-				}
 			case "run":
 				if c, _ := params["command"].(string); c != "" {
 					entry := clip(c, 100) // long enough that a compound "mkdir && cd && go mod init X" isn't cut before the part that actually identifies it
@@ -1579,7 +1618,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 			if cancelled || acted {
 				tr.Cancelled, tr.Stopped = cancelled, true
 				tr.Returns = returns
-				tr.Final = stopNote(msgs, cancelled, err)
+				tr.Final = stopNote(msgs, cancelled, err, a.reg)
 				// Three paths end a run early and two of them account for the goal;
 				// this one said nothing at all. Reported live: a run with a standing
 				// goal died here on one collapsed generation, and the ending never
@@ -1589,7 +1628,7 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				// spend another model call.
 				if !cancelled {
 					met, missing, asked := a.judgeOnGiveUp(ctx, a.target(goal, msgs), returns, hadProductiveTurn,
-						"turn_failed", stopNote(msgs, false, err)+actionsDigest(msgs, a.reg)+a.priorGapNote(returns, goal), msgs)
+						"turn_failed", stopNote(msgs, false, err, a.reg)+actionsDigest(msgs, a.reg)+a.priorGapNote(returns, goal), msgs)
 					goalMet = met
 					if !met {
 						tr.Missing = firstNonEmpty(missing, lastMissing)
@@ -1622,8 +1661,17 @@ func (a *Agent) Run(ctx context.Context, goal string) (tr Transcript, err error)
 				}
 				tr.PromptTokens = promptTokens
 				a.emit("final", map[string]any{"text": tr.Final})
-				if acted {
-					a.remember(goal, sent, tr.Final, msgs)
+				// The session keeps the model's last words too: the note alone
+				// names tools, and a "continue" after hours of work would start
+				// from nothing. Kept even when no tool ran — a long answer cut
+				// off is worth as much.
+				kept := tr.Final
+				words := lastWords(msgs[min(len(hist)+2, len(msgs)):])
+				if words != "" {
+					kept += "\n\nLast said before the stop:\n" + words
+				}
+				if acted || words != "" {
+					a.remember(goal, sent, kept, msgs)
 				}
 				return tr, nil
 			}

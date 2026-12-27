@@ -89,6 +89,7 @@ type tuiModel struct {
 	planTask      bool      // the running task started in plan mode → offer accept-plan when it finishes
 	taskCancelled bool      // the running task was cancelled by esc → don't offer accept-plan
 	typo          typoGuard // holds back a mistyped /command once
+	chordX        bool      // ctrl+x was pressed while a task runs; the next key says what to do
 	epoch         int64     // current run's epoch (mirrors app.taskEpoch) — stale taskDoneMsgs are ignored
 	searchQuery   string    // Ctrl+R reverse-search query (stHistSearch)
 	searchIdx     int       // index into app.promptHist of the current match; -1 = none
@@ -1178,7 +1179,20 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil // ignore other keys; keep showing the prompt
 
 	case stRunning:
+		if m.chordX { // the key after ctrl+x
+			m.chordX = false
+			switch k.String() {
+			case "ctrl+s":
+				return m.sendNow()
+			case "ctrl+x":
+				m.steerNow()
+				return m, nil
+			}
+		}
 		switch k.String() {
+		case "ctrl+x":
+			m.chordX = true
+			return m, nil
 		case "y", "Y", "n", "N", "a", "A":
 			// Answer a pending approval directly — but only with an empty input, so
 			// typing a word starting with y/n/a mid-sentence still just types.
@@ -1197,36 +1211,7 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.input, cmd = m.input.Update(k)
 			return m, cmd
 		case "esc":
-			if m.cancel == nil && m.busyMsg != "" {
-				// A non-task chore (update / compact / model list) has no cancel
-				// hook — saying "cancelling" would be a lie.
-				m.push(cDim.Render("  " + m.busyMsg + " can't be cancelled — it finishes on its own"))
-				return m, nil
-			}
-			if m.state == stRunning && m.taskCancelled {
-				// Already asked to cancel and it still hasn't stopped — the request
-				// is wedged (classic after the laptop sleeps: a dead socket read that
-				// ignores cancellation). Force-detach so the UI isn't held hostage.
-				return m.forceDetach()
-			}
-			if m.cancel != nil {
-				m.cancel()
-			}
-			m.taskCancelled = true // a cancelled plan run shouldn't pop the accept-plan prompt
-			m.bridge.Abort()       // deny any in-flight approvals so no tool goroutine hangs
-			m.push(cDim.Render("  …cancelling  (esc again to force-detach if it's stuck)"))
-			if m.pending != nil {
-				// The shown approval consumed the single reader; re-arm one so the
-				// next task's approvals are still read. Deny it outright: one asked
-				// before this task began holds an earlier abort signal, which
-				// Abort never closes.
-				if m.pending.dismiss != nil {
-					close(m.pending.dismiss)
-				}
-				m.pending = nil
-				return m, m.waitApproval()
-			}
-			return m, nil
+			return m.cancelRun()
 		case "enter":
 			line := strings.TrimSpace(m.input.Value())
 			if line == "" {
@@ -1383,6 +1368,87 @@ func (m *tuiModel) applyPendingMode() {
 	if want := *q; want != m.app.mode() {
 		m.push(cDim.Render("  " + m.app.setMode(want)))
 	}
+}
+
+// takeTyped takes the queued messages that aren't commands, and what is in
+// the input, as one text — what ctrl+x sends.
+func (m *tuiModel) takeTyped() string {
+	var parts, keep []string
+	for _, q := range m.queued {
+		if isCommandLine(q) {
+			keep = append(keep, q)
+		} else {
+			parts = append(parts, q)
+		}
+	}
+	if s := strings.TrimSpace(m.input.Value()); s != "" && !isCommandLine(s) {
+		m.recordInput(s)
+		parts = append(parts, s)
+		m.input.SetValue("")
+	}
+	m.queued = keep
+	return strings.Join(parts, "\n\n")
+}
+
+// sendNow is ctrl+x ctrl+s: stop the running task and start on what was typed
+// for after it, at once.
+func (m *tuiModel) sendNow() (tea.Model, tea.Cmd) {
+	text := m.takeTyped()
+	if text == "" {
+		m.push(cDim.Render("  nothing typed to send — esc stops the task"))
+		return m, nil
+	}
+	m.queued = append([]string{text}, m.queued...)
+	m.syncViewport()
+	return m.cancelRun()
+}
+
+// steerNow is ctrl+x ctrl+x: what was typed for after the task goes into it
+// instead, on its next turn.
+func (m *tuiModel) steerNow() {
+	text := m.takeTyped()
+	if text == "" {
+		m.push(cDim.Render("  nothing typed to steer with"))
+		return
+	}
+	m.addSteer(text)
+	m.push(cYou.Render("❯ ") + text)
+	m.push(cDim.Render("  ↪ steering the running task — it lands on its next turn"))
+}
+
+// cancelRun is esc while a task runs: cancel it, and force-detach when an
+// earlier cancel is still stuck.
+func (m *tuiModel) cancelRun() (tea.Model, tea.Cmd) {
+	if m.cancel == nil && m.busyMsg != "" {
+		// A non-task chore (update / compact / model list) has no cancel
+		// hook — saying "cancelling" would be a lie.
+		m.push(cDim.Render("  " + m.busyMsg + " can't be cancelled — it finishes on its own"))
+		return m, nil
+	}
+	if m.state == stRunning && m.taskCancelled {
+		// Already asked to cancel and it still hasn't stopped — the request
+		// is wedged (classic after the laptop sleeps: a dead socket read that
+		// ignores cancellation). Force-detach so the UI isn't held hostage.
+		return m.forceDetach()
+	}
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.taskCancelled = true // a cancelled plan run shouldn't pop the accept-plan prompt
+	m.bridge.Abort()       // deny any in-flight approvals so no tool goroutine hangs
+	m.push(cDim.Render("  …cancelling  (esc again to force-detach if it's stuck)"))
+	if m.pending != nil {
+		// The shown approval consumed the single reader; re-arm one so the
+		// next task's approvals are still read. Deny it outright: one asked
+		// before this task began holds an earlier abort signal, which
+		// Abort never closes.
+		if m.pending.dismiss != nil {
+			close(m.pending.dismiss)
+		}
+		m.pending = nil
+		return m, m.waitApproval()
+	}
+	return m, nil
 }
 
 // afterTask hands control back once a finished task is off the screen: the plan
@@ -1590,6 +1656,14 @@ func (m *tuiModel) drainQueue() (tea.Model, tea.Cmd) {
 	for len(m.queued) > 0 {
 		next := m.queued[0]
 		m.queued = m.queued[1:]
+		if !isCommandLine(next) {
+			// Messages typed one after another while the last task ran are one
+			// thought: they go as one task, not a task each.
+			for len(m.queued) > 0 && !isCommandLine(m.queued[0]) {
+				next += "\n\n" + m.queued[0]
+				m.queued = m.queued[1:]
+			}
+		}
 		m.syncViewport()                                // it left the pinned queue
 		m.push(cYou.Render("❯ ") + redactSecrets(next)) // a queued /ai key carries its token
 		if isCommandLine(next) {
@@ -2751,6 +2825,8 @@ var keyHelp = [][2]string{
 	{"ctrl+u", "clear the input · ctrl+l clear the screen · PgUp/PgDn scroll the log"},
 	{"esc", "cancel the running task, or back out of a panel"},
 	{"ctrl+t", "while a task runs: toggle a live view of the model's reasoning/thinking text"},
+	{"ctrl+x ctrl+s", "while a task runs: stop it and send what you typed (queued + input) at once"},
+	{"ctrl+x ctrl+x", "while a task runs: send what you typed into it — it lands on its next turn"},
 	{"ctrl+c", "quit"},
 }
 

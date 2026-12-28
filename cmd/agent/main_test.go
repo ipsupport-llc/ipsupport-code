@@ -840,8 +840,12 @@ func TestConfigPanelMemoryToggleAndCompactThresholdCycle(t *testing.T) {
 		t.Errorf("after toggle, memory = %q, want raw", m.app.cfg.Memory)
 	}
 	m.configActivate()
+	if m.app.cfg.Memory != "full" {
+		t.Errorf("after the second toggle, memory = %q, want full", m.app.cfg.Memory)
+	}
+	m.configActivate()
 	if m.app.cfg.Memory != "" {
-		t.Errorf("second toggle should go back to summary (empty), got %q", m.app.cfg.Memory)
+		t.Errorf("third toggle should go back to summary (empty), got %q", m.app.cfg.Memory)
 	}
 
 	m.cfgCursor = cursorFor("compact_threshold")

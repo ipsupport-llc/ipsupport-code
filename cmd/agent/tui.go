@@ -320,7 +320,15 @@ func (m *tuiModel) offerGoalResume() {
 // missing.
 func (m *tuiModel) sessionRecap() []string {
 	const maxExchanges, maxAnswerLines = 10, 200
-	h := m.app.ag.History()
+	var h []llm.Message
+	for _, msg := range m.app.ag.History() {
+		// Full memory keeps the steps between as well: tool results, turns with
+		// nothing but calls, and this program's own notes to the model.
+		if msg.Role == "tool" || strings.TrimSpace(agent.StripNotes(msg.Content)) == "" {
+			continue
+		}
+		h = append(h, msg)
+	}
 	if len(h) == 0 {
 		return nil
 	}
@@ -2375,6 +2383,7 @@ func (m *tuiModel) startTask() (context.Context, context.CancelFunc) {
 func (m *tuiModel) forceDetach() (tea.Model, tea.Cmd) {
 	old := m.app.ag
 	old.Detach()              // silence the wedged run (emit/remember → no-ops)
+	old.KeepProgress()        // full memory: the fresh agent goes on from what it had done
 	m.app.requeueMidRunJobs() // job results it took never reach history — the fresh agent gets them
 	// Before the fresh agent is built: a mode the run took is in the app's
 	// mode by now, and one it did not is ours to apply (takeMode's lock).

@@ -78,6 +78,20 @@ type Message struct {
 	// size estimate. Never saved: a session file is not trusted to name files
 	// for the program to upload.
 	Images []string `json:"-"`
+	// Past marks a message of an earlier task in a running one's
+	// conversation, where full memory keeps tool calls too: what one task did
+	// must not be counted as another's (see Current). Never sent or saved.
+	Past bool `json:"-"`
+}
+
+// Current is the part of a run's messages after those of earlier tasks.
+func Current(msgs []Message) []Message {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Past {
+			return msgs[i+1:]
+		}
+	}
+	return msgs
 }
 
 // Chatter is the one-method abstraction over any chat model with tool calling.

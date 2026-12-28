@@ -3665,6 +3665,12 @@ func (a *app) wire() error {
 		priorGen = a.ag.HistoryGen()
 		priorTrim = a.ag.FrontTrimCount()
 	}
+	if a.cfg.Memory != "full" {
+		if plain := agent.PlainHistory(prior); len(plain) != len(prior) {
+			prior = plain
+			priorGen++ // another conversation: /rewind's checkpoints don't fit it
+		}
+	}
 	a.ag = agent.New(a.client, reg, a.kb, a.tracer, a.systemPrompt(), a.goalSteps())
 	// Carry historyGen forward too: a fresh Agent starts at 0, and without
 	// seeding every rebuild would land back at the same low gen, letting a
@@ -3711,6 +3717,11 @@ func (a *app) wire() error {
 		if a.cfg.Memory == "raw" && hist < rawMemoryMaxHistory {
 			hist = rawMemoryMaxHistory
 		}
+	}
+	if a.cfg.Memory == "full" {
+		hist = 0 // no cap: it counts messages, and one task can be hundreds
+		a.ag.SetFullHistory(true)
+		a.ag.SetProgress(a.saveSessionAs)
 	}
 	a.ag.SetMaxHistory(hist)
 	a.refreshTelemetry() // a.cfg may have changed under it — /offline, /login, a model switch
@@ -4008,6 +4019,9 @@ func (a *app) loadSession() {
 	if dropped := len(sf.History) - len(h); dropped > 0 {
 		slog.Warn("session restored without messages that came before its first question", "dropped", dropped, "kept", len(h))
 	}
+	if a.cfg.Memory != "full" {
+		h = agent.PlainHistory(h)
+	}
 	a.ag.SetHistory(h)
 	a.restoreWorkdir(sf.Workdir)
 	a.sessionLive = true
@@ -4096,9 +4110,21 @@ func (a *app) saveSession() {
 	if a.readOnly {
 		return // a throwaway session
 	}
-	sf := sessionFile{History: a.ag.History(), Workdir: a.workdirRel()}
+	a.saveSessionAs(a.ag.History())
+}
+
+// saveSessionAs writes h as the active session.
+func (a *app) saveSessionAs(h []llm.Message) {
+	if a.readOnly {
+		return
+	}
+	perm := os.FileMode(0o644)
+	if a.cfg.Memory == "full" {
+		perm = 0o600 // it holds what the tools read and printed
+	}
+	sf := sessionFile{History: h, Workdir: a.workdirRel()}
 	if data, err := json.Marshal(sf); err == nil {
-		_ = writeShared(a.sessionPath(), data, 0o644)
+		_ = writeShared(a.sessionPath(), data, perm)
 	}
 }
 
@@ -4635,7 +4661,7 @@ func (a *app) recordRun(tr agent.Transcript) {
 	a.statusMu.Lock()
 	a.tasks++
 	a.steps += tr.Steps
-	for _, m := range tr.Messages {
+	for _, m := range llm.Current(tr.Messages) {
 		if m.Role == "tool" {
 			a.toolCalls++
 		}

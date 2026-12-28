@@ -454,13 +454,16 @@ func (m *tuiModel) configRowView(key string) (label, value, hint string) {
 		return "offline", onOff(m.app.cfg.Offline), "enter: toggle (no internet egress)"
 	case "memory":
 		v := "summary"
-		if m.app.cfg.Memory == "raw" {
+		switch m.app.cfg.Memory {
+		case "raw":
 			v = "raw (never summarize)"
+		case "full":
+			v = "full (keep tool calls and results; for a fast server)"
 		}
-		return "memory", v, "enter: toggle summary/raw"
+		return "memory", v, "enter: cycle summary/raw/full"
 	case "compact_threshold":
 		v := fmt.Sprintf("%.0f%% of context", compactThreshold(m.app.cfg.CompactThreshold)*100)
-		return "compact at", v, "enter: cycle (only used in summary memory)"
+		return "compact at", v, "enter: cycle (not used in raw memory)"
 	case "max_steps":
 		v := fmt.Sprintf("auto (%d)", m.app.goalSteps())
 		if m.app.cfg.GoalMaxSteps > 0 {
@@ -473,6 +476,9 @@ func (m *tuiModel) configRowView(key string) (label, value, hint string) {
 		eff := autoMaxHistory(act.ContextWindow)
 		if m.app.ag != nil {
 			eff = m.app.ag.MaxHistory()
+		}
+		if m.app.cfg.Memory == "full" {
+			return "max history", "no cap (full memory)", "enter: cycle (used in summary and raw memory)"
 		}
 		v := fmt.Sprintf("auto (%d)", eff)
 		if set := m.app.cfg.MaxHistory; set > 0 {
@@ -653,11 +659,8 @@ func (m *tuiModel) activateConfigRow(key string) (tea.Model, tea.Cmd) {
 		m.input.CursorEnd()
 	case "offline": // toggle internet egress
 		m.pushLines(m.app.offlineCommand(map[bool]string{true: "off", false: "on"}[m.app.cfg.Offline]))
-	case "memory": // toggle summary ⇄ raw
-		next := "raw"
-		if m.app.cfg.Memory == "raw" {
-			next = ""
-		}
+	case "memory":
+		next := nextMemory(m.app.cfg.Memory)
 		if err := config.SaveMemory(next); err != nil {
 			m.push(cErr.Render("  could not persist: " + err.Error()))
 			break
@@ -1055,6 +1058,17 @@ func nextFloat(cur float64, cycle []float64) float64 {
 		}
 	}
 	return cycle[0]
+}
+
+// nextMemory is the memory setting after cur in the panel's cycle.
+func nextMemory(cur string) string {
+	switch cur {
+	case "raw":
+		return "full"
+	case "full":
+		return ""
+	}
+	return "raw"
 }
 
 var compactThresholdCycle = []float64{0.5, 0.65, 0.75, 0.85, 0.95}

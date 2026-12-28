@@ -327,7 +327,7 @@ const summaryBudget = 12000
 
 func summarize(t agent.Transcript) string {
 	var b strings.Builder
-	for _, m := range t.Messages {
+	for _, m := range llm.Current(t.Messages) {
 		switch m.Role {
 		case "user":
 			// Only what the USER actually asked is the goal. Everything this
@@ -404,7 +404,7 @@ func clipTail(s string, n int) string {
 // "avoid" lesson is made of.
 func failedToolResults(t agent.Transcript) int {
 	n := 0
-	for _, m := range t.Messages {
+	for _, m := range llm.Current(t.Messages) {
 		if m.Role == "tool" && m.IsError {
 			n++
 		}
@@ -414,7 +414,7 @@ func failedToolResults(t agent.Transcript) int {
 
 // usedTools reports whether the run actually called any tool.
 func usedTools(t agent.Transcript) bool {
-	for _, m := range t.Messages {
+	for _, m := range llm.Current(t.Messages) {
 		// The done signal's paired result is a tool message too, but a run that
 		// only said "done" did no work to learn from (found by review: it paid
 		// for one or two reflection calls over nothing).

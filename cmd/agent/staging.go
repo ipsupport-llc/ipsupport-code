@@ -280,11 +280,7 @@ var cycleRows = map[string]cycleRow{
 		func(s *shadow) { s.cfg.Run.TimeoutSeconds = nextInt(s.cfg.Run.TimeoutSeconds, timeoutCycle) }},
 	"offline": {func(s *shadow) string { return strconv.FormatBool(s.cfg.Offline) }, func(s *shadow) { flip(&s.cfg.Offline) }},
 	"memory": {func(s *shadow) string { return s.cfg.Memory }, func(s *shadow) {
-		if s.cfg.Memory == "raw" {
-			s.cfg.Memory = ""
-		} else {
-			s.cfg.Memory = "raw"
-		}
+		s.cfg.Memory = nextMemory(s.cfg.Memory)
 	}},
 	"compact_threshold": {func(s *shadow) string { return fmt.Sprint(compactThreshold(s.cfg.CompactThreshold)) },
 		func(s *shadow) {

@@ -643,8 +643,10 @@ anything, since your answer there is the label it learns from:
 The panel stays under the log however far it scrolls, and the call is not in
 the log while it waits. Typing still goes to the input; ↑ moves the keys to
 the prompt (y / n / a, or ←→ and enter), and ↓ or esc goes back without
-answering. Once answered, the call goes into the log with `⚙ run shell` in
-green (allowed) or red (denied).
+answering. Once answered, the call goes into the log; `⚙ run shell` turns
+red if denied, or green or red by how the command went once it has run.
+Only those words are colored, not the output. The newest shell or web call
+and its output are bright, earlier ones dim.
 
 Nothing is shown for a call it had nothing to say about — a number on every
 routine line is how a risk signal gets tuned out.

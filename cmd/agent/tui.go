@@ -139,7 +139,7 @@ type tuiModel struct {
 	// before its approval to be taken back out; apHold says the pending
 	// approval's call is held; apCall is that call once it is in hand; and
 	// lateCall is the detail of a call answered before it arrived.
-	runCalls []runCallRef
+	runCalls []*callRef
 	apHold   bool
 	apCall   *uiEvent
 	lateCall string
@@ -173,11 +173,18 @@ type liveSub struct {
 	steps    int
 }
 
-// runCallRef is a run call drawn in the log: its event and its rows as pushed.
-type runCallRef struct {
-	e     uiEvent
-	start int
-	rows  []string
+// callRef is a shell or web call drawn in the log, kept so it can be drawn
+// again: when its result comes (its words turn green or red) and when a newer
+// call comes (it dims). start/rows and outStart/out are where its call and
+// its output are in m.history, as last drawn.
+type callRef struct {
+	e        uiEvent
+	start    int
+	rows     []string
+	obs      *uiEvent // its result, once in
+	outStart int
+	out      []string
+	denied   bool
 }
 
 const defaultPlaceholder = "type a task, or /help"
@@ -696,7 +703,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if e.kind == "steer" {
 				m.steerDelivered(e)
 			}
-			if !m.routeRunCall(e) {
+			if !m.routeCall(e) && !m.routeResult(e) {
 				m.push(m.renderEvent(e)...)
 			}
 			if e.kind == "final" {
@@ -3620,7 +3627,7 @@ func (m *tuiModel) renderEvent(e uiEvent) []string {
 		risk, _ := e.fields["risk"].(string)
 		if t == "run" {
 			if c := paramStr(e.fields["params"], "command"); c != "" {
-				return m.runCallLines(a, c, e.fields["params"], risk, cToolCall)
+				return m.runCallLines(a, c, e.fields["params"], risk, cToolCall, cDim)
 			}
 		}
 		detail := compactJSON(e.fields["params"])
@@ -4006,7 +4013,7 @@ const maxRunCallLines = 40
 // it: wrapped to the terminal, not clipped. Reported: a long Get-ChildItem path
 // was cut at 80 characters of JSON (backslashes doubled), and nothing could
 // show the rest, so what ran could not be checked.
-func (m *tuiModel) runCallLines(action, command string, params any, risk string, headStyle lipgloss.Style) []string {
+func (m *tuiModel) runCallLines(action, command string, params any, risk string, headStyle, bodyStyle lipgloss.Style) []string {
 	extra := ""
 	if p, ok := params.(map[string]any); ok && len(p) > 1 {
 		rest := make(map[string]any, len(p)-1)
@@ -4039,7 +4046,7 @@ func (m *tuiModel) runCallLines(action, command string, params any, risk string,
 			out = append(out, cDim.Render(fmt.Sprintf("%s… %d more lines", indent, len(body)-i)))
 			break
 		}
-		out = append(out, cDim.Render(indent+l))
+		out = append(out, bodyStyle.Render(indent+l))
 	}
 	return out
 }
@@ -4105,30 +4112,166 @@ func runDetail(e uiEvent) string {
 	return c
 }
 
-// routeRunCall logs a shell call, or holds it, and reports whether e was one.
-// The call of the approval now waiting is held until it is answered; one
-// answered before it arrived is already in the log and is dropped; any other
-// is logged and remembered, in case its approval comes after it.
-func (m *tuiModel) routeRunCall(e uiEvent) bool {
-	d := runDetail(e)
-	if d == "" {
+// tracksCall reports whether e is a call drawn as a tracked block (see
+// callRef): a shell command or a web call.
+func tracksCall(e uiEvent) bool {
+	if e.kind != "tool_call" {
 		return false
 	}
-	if m.pending != nil && m.apHold && m.apCall == nil && m.pending.detail == d {
-		m.apCall = &e
-		return true
+	t, _ := e.fields["tool"].(string)
+	return (t == "run" && paramStr(e.fields["params"], "command") != "") || t == "web"
+}
+
+// routeCall logs a shell or web call, or holds it, and reports whether e was
+// one. The call of the approval now waiting is held until it is answered; one
+// answered before it arrived is already in the log and is dropped; any other
+// is logged, and remembered in case its approval comes after it.
+func (m *tuiModel) routeCall(e uiEvent) bool {
+	if !tracksCall(e) {
+		return false
 	}
-	if m.lateCall == d {
-		m.lateCall = ""
-		return true
+	if d := runDetail(e); d != "" {
+		if m.pending != nil && m.apHold && m.apCall == nil && m.pending.detail == d {
+			m.apCall = &e
+			return true
+		}
+		if m.lateCall == d {
+			m.lateCall = ""
+			return true
+		}
 	}
-	rows := m.renderEvent(e)
-	m.runCalls = append(m.runCalls, runCallRef{e: e, start: len(m.history), rows: rows})
+	m.logCall(&callRef{e: e})
+	return true
+}
+
+// routeResult draws the result of the newest tracked call still waiting for
+// one, and reports whether e was it. A task runs its calls one at a time, so
+// that is the call it belongs to. The call's "run shell" / "web fetch" turns
+// green or red; the output itself is not colored.
+func (m *tuiModel) routeResult(e uiEvent) bool {
+	if e.kind != "observation" || len(m.runCalls) == 0 {
+		return false
+	}
+	c := m.runCalls[len(m.runCalls)-1]
+	tool, _ := e.fields["tool"].(string)
+	ct, _ := c.e.fields["tool"].(string)
+	if c.obs != nil || tool != ct {
+		return false
+	}
+	c.obs = &e
+	m.redrawCall(c, true)
+	content, _ := e.fields["content"].(string)
+	c.outStart, c.out = len(m.history), resultLines(e, content, true)
+	m.push(c.out...)
+	return true
+}
+
+// logCall pushes c as the newest call; the one before it dims.
+func (m *tuiModel) logCall(c *callRef) {
+	if n := len(m.runCalls); n > 0 {
+		m.redrawCall(m.runCalls[n-1], false)
+	}
+	c.rows = m.callRows(c, true)
+	c.start = len(m.history)
+	m.runCalls = append(m.runCalls, c)
 	if len(m.runCalls) > 16 {
 		m.runCalls = m.runCalls[1:]
 	}
-	m.push(rows...)
-	return true
+	m.push(c.rows...)
+}
+
+// callRows draws a tracked call: "⚙ run shell" / "⚙ web fetch" in the color
+// of how it went (green ran fine, red failed or was denied, the tool color
+// while it hasn't finished), the command bright while it is the newest call
+// and dim once a newer one is in the log.
+func (m *tuiModel) callRows(c *callRef, latest bool) []string {
+	head := cToolCall
+	switch {
+	case c.denied:
+		head = cErr
+	case c.obs != nil:
+		head = cOk
+		if isErr, _ := c.obs.fields["is_error"].(bool); isErr {
+			head = cErr
+		}
+	}
+	body := cDim
+	if latest {
+		body = cBright
+	}
+	t, _ := c.e.fields["tool"].(string)
+	a, _ := c.e.fields["action"].(string)
+	risk, _ := c.e.fields["risk"].(string)
+	if t == "run" {
+		return m.runCallLines(a, paramStr(c.e.fields["params"], "command"), c.e.fields["params"], risk, head, body)
+	}
+	line := head.Render("  ⚙ "+t+" "+a) + body.Render(" "+compactJSON(c.e.fields["params"]))
+	if risk != "" {
+		line += cErr.Render("  ⚠ " + risk)
+	}
+	return []string{line}
+}
+
+// resultLines draws a tracked call's output, uncolored: bright while its call
+// is the newest, dim after; the marker says how it went.
+func resultLines(e uiEvent, content string, latest bool) []string {
+	style := cDim
+	if latest {
+		style = cBright
+	}
+	if isErr, _ := e.fields["is_error"].(bool); isErr {
+		return outputLines(content, "✖", style)
+	}
+	return outputLines(content, "→", style)
+}
+
+// redrawCall draws c again in place, as the newest call or not, with its
+// output if it has any. Rows changed since (a /clear wiped them) are left
+// alone.
+func (m *tuiModel) redrawCall(c *callRef, latest bool) {
+	changed := m.replaceRows(c.start, c.rows, m.callRows(c, latest))
+	if changed != nil {
+		c.rows = changed
+	}
+	if c.obs != nil && c.out != nil {
+		content, _ := c.obs.fields["content"].(string)
+		if out := m.replaceRows(c.outStart, c.out, resultLines(*c.obs, content, latest)); out != nil {
+			c.out = out
+		}
+	}
+}
+
+// replaceRows swaps the log rows old, found at start, for rows, and returns
+// rows — or nil if old is no longer there. Tracked rows after it move along
+// if the count changed.
+func (m *tuiModel) replaceRows(start int, old, rows []string) []string {
+	end := start + len(old)
+	if start < 0 || end > len(m.history) || !slices.Equal(m.history[start:end], old) {
+		return nil
+	}
+	if slices.Equal(old, rows) {
+		return rows
+	}
+	atBottom := !m.ready || m.vp.AtBottom()
+	m.history = slices.Concat(m.history[:start], rows, m.history[end:])
+	if d := len(rows) - len(old); d != 0 {
+		for _, c := range m.runCalls {
+			if c.start > start {
+				c.start += d
+			}
+			if c.out != nil && c.outStart > start {
+				c.outStart += d
+			}
+		}
+	}
+	m.rewrapLog()
+	if m.ready {
+		m.vp.SetContent(m.renderContent())
+		if atBottom {
+			m.vp.GotoBottom()
+		}
+	}
+	return rows
 }
 
 // takeBackRunCall takes the shell call an approval is about out of the log,
@@ -4136,48 +4279,45 @@ func (m *tuiModel) routeRunCall(e uiEvent) bool {
 // /clear since would have wiped them).
 func (m *tuiModel) takeBackRunCall(detail string) {
 	for i := len(m.runCalls) - 1; i >= 0; i-- {
-		r := m.runCalls[i]
-		end := r.start + len(r.rows)
-		if runDetail(r.e) != detail || end > len(m.history) || !slices.Equal(m.history[r.start:end], r.rows) {
+		c := m.runCalls[i]
+		if c.obs != nil || runDetail(c.e) != detail {
 			continue
 		}
-		atBottom := !m.ready || m.vp.AtBottom()
-		m.history = append(m.history[:r.start], m.history[end:]...)
-		for j := i + 1; j < len(m.runCalls); j++ {
-			m.runCalls[j].start -= len(r.rows)
+		if m.replaceRows(c.start, c.rows, []string{}) == nil {
+			continue // not in the log as drawn any more
 		}
 		m.runCalls = append(m.runCalls[:i], m.runCalls[i+1:]...)
-		m.rewrapLog()
-		if m.ready {
-			m.vp.SetContent(m.renderContent())
-			if atBottom {
-				m.vp.GotoBottom()
-			}
+		if n := len(m.runCalls); n > 0 && i == n {
+			m.redrawCall(m.runCalls[n-1], true) // the one before is the newest again
 		}
-		e := r.e
+		e := c.e
 		m.apCall = &e
 		return
 	}
 }
 
-// logAnswer logs the answer to req. A held shell call goes into the log
-// now, "run shell" green if allowed and red if not, the command dimmed under
-// it. If its call event has not arrived yet, the rows are made from the
+// logAnswer logs the answer to req. A held shell call goes into the log now:
+// red if denied; if allowed, in the tool color until its result turns it
+// green or red. If its call event has not arrived yet, it is made from the
 // approval itself, and the event is dropped when it comes. Anything else gets
 // a "→ allowed/denied" line. note, if any, is said under it ("won't ask about
 // … again this session").
 func (m *tuiModel) logAnswer(req approvalReq, ok bool, note string) {
 	switch {
-	case m.apHold && m.apCall != nil:
-		m.push(m.answeredRunCall(*m.apCall, ok, note)...)
 	case m.apHold:
-		cmd, params := req.detail, map[string]any{"command": req.detail}
-		if i := strings.LastIndex(cmd, "\n  in: "); i >= 0 {
-			cmd, params = cmd[:i], map[string]any{"command": cmd[:i], "cwd": cmd[i+len("\n  in: "):]}
+		call := m.apCall
+		if call == nil {
+			params := map[string]any{"command": req.detail}
+			if i := strings.LastIndex(req.detail, "\n  in: "); i >= 0 {
+				params = map[string]any{"command": req.detail[:i], "cwd": req.detail[i+len("\n  in: "):]}
+			}
+			call = &uiEvent{kind: "tool_call", fields: map[string]any{"tool": "run", "action": "shell", "params": params, "risk": req.risk}}
+			m.lateCall = req.detail
 		}
-		call := uiEvent{kind: "tool_call", fields: map[string]any{"tool": "run", "action": "shell", "params": params, "risk": req.risk}}
-		m.push(m.answeredRunCall(call, ok, note)...)
-		m.lateCall = req.detail
+		m.logCall(&callRef{e: *call, denied: !ok})
+		if note != "" {
+			m.push(cDim.Render("    " + note))
+		}
 	default:
 		verdict := cErr.Render("denied")
 		if ok {
@@ -4190,22 +4330,6 @@ func (m *tuiModel) logAnswer(req approvalReq, ok bool, note string) {
 		m.push(line)
 	}
 	m.apHold, m.apCall = false, nil
-}
-
-// answeredRunCall is a shell call's log rows once answered: "⚙ run shell"
-// in green (allowed) or red (denied), the command dimmed below.
-func (m *tuiModel) answeredRunCall(e uiEvent, ok bool, note string) []string {
-	style := cErr
-	if ok {
-		style = cOk
-	}
-	a, _ := e.fields["action"].(string)
-	risk, _ := e.fields["risk"].(string)
-	rows := m.runCallLines(a, paramStr(e.fields["params"], "command"), e.fields["params"], risk, style)
-	if note != "" {
-		rows = append(rows, cDim.Render("    "+note))
-	}
-	return rows
 }
 
 // focusApproval moves the keys to the pending prompt (↑): the input greys

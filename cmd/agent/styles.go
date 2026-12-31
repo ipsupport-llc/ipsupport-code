@@ -16,6 +16,9 @@ var (
 	// when a run is allowed to stop, so it has to be visible while it is on.
 	cGoal = lipgloss.NewStyle().Foreground(lipgloss.Color("13"))
 	cDim  = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	// cBright is the newest shell/web call and its output; earlier ones are
+	// cDim, so the one that just ran stands out.
+	cBright = lipgloss.NewStyle().Foreground(lipgloss.Color("15"))
 
 	// diffCtx styles unchanged context lines in a diff. Added/removed rows are
 	// built with raw ANSI in tui.go so a full-row background can coexist with

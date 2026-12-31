@@ -2260,11 +2260,13 @@ func (m *tuiModel) rename(name string) {
 }
 
 // setSuggestion shows a model-proposed next step (parsed from the final answer's
-// NEXT: line) as Tab-acceptable ghost text plus a visible hint line.
+// NEXT: line) as Tab-acceptable ghost text in the empty input — and only there.
+// It used to be printed into the log as well ("✦ next: … (Tab)"), where it
+// stayed for good after the suggestion was taken or the next task had begun.
+// The ghost text goes as soon as either happens.
 func (m *tuiModel) setSuggestion(text string) {
 	m.suggestion = text
-	m.input.Placeholder = text + "   (Tab to accept)"
-	m.push(cDim.Render("  ✦ next: ") + m.accentBold().Render(text) + cDim.Render("   (Tab)"))
+	m.input.Placeholder = "✦ next: " + text + "   (Tab to accept)"
 }
 
 // startUpdate self-updates from GitHub in the background. An optional

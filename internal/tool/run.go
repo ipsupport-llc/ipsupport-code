@@ -122,13 +122,16 @@ func (r *runTool) shell(ctx context.Context, a Args) Result {
 		}
 	}
 
+	// A per-call timeout may RAISE the configured one, never lower it. It used
+	// to replace it: models routinely send "timeout":120, so with
+	// run.timeout_seconds at 5m every command was still killed at 2m.
 	timeout := r.timeout
 	if s := a.Int("timeout", 0); s > 0 { // per-call override, capped (clamp before
 		maxSecs := int(maxRunTimeout / time.Second) // multiplying so a huge value
 		if s > maxSecs {                            // can't overflow to a negative
 			s = maxSecs // duration → instant timeout
 		}
-		timeout = time.Duration(s) * time.Second
+		timeout = max(timeout, time.Duration(s)*time.Second)
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, timeout)

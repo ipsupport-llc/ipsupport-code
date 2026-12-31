@@ -872,6 +872,6 @@ func Select(nfd int, r *FdSet, w *FdSet, e *FdSet, timeout *Timeval) (n int, err
 
 // Extended attributes: trinix keeps none.
 
-func Listxattr(path string, dest []byte) (sz int, err error)            { return 0, ENOTSUP }
+func Listxattr(path string, dest []byte) (sz int, err error)             { return 0, ENOTSUP }
 func Getxattr(path string, attr string, dest []byte) (sz int, err error) { return 0, ENOTSUP }
 func Setxattr(path string, attr string, data []byte, flags int) error    { return ENOTSUP }

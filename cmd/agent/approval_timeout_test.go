@@ -104,8 +104,7 @@ func TestAnExpiredApprovalLeavesAPanelOpen(t *testing.T) {
 // on "running" with no task behind it.
 func TestAnExpiredApprovalFinalizesTheTaskBehindIt(t *testing.T) {
 	m := &tuiModel{app: wiredApp(t), bridge: newBridge(), input: textarea.New(), state: stRunning, spin: spinner.New(), taskDoneAway: true}
-	got := askThroughTheUI(t, m)
-	m.handleKey(tea.KeyMsg{Type: tea.KeyEsc}) // back to typing; still pending
+	got := askThroughTheUI(t, m) // the prompt doesn't take focus: still typing, still pending
 	m.approveBy = time.Now().Add(-time.Second)
 	m.Update(spinner.TickMsg{})
 	<-got
@@ -240,6 +239,7 @@ func TestTheModelIsToldNobodyAnswered(t *testing.T) {
 		t.Errorf("TUI timeout told the model %q, want that nobody answered", gone)
 	}
 	got = ask()
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp}) // the prompt only answers once focused
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
 	if gone := <-got; gone != "" {
 		t.Errorf("an explicit no came back as %q, want the plain refusal", gone)

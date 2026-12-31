@@ -174,6 +174,7 @@ func TestTUIAllowOnAFlaggedPromptCoversFlaggedCalls(t *testing.T) {
 		a := &app{}
 		m := &tuiModel{app: a, bridge: newBridge(), state: stRunning, input: textarea.New()}
 		m.Update(approvalMsg(approvalReq{kind: "run", detail: flaggedCommand, risk: tc.risk, reply: make(chan bool, 1)}))
+		m.handleKey(tea.KeyMsg{Type: tea.KeyUp}) // focus the prompt
 		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
 		if !a.sessionAllowed("run") {
 			t.Errorf("risk %q: 'a' did not allow the category", tc.risk)

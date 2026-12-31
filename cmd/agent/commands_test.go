@@ -105,3 +105,21 @@ func TestTypoGuardHoldsOnce(t *testing.T) {
 		t.Fatalf("plain text held back: %q", h)
 	}
 }
+
+// Reported: "/continue" isn't a command, went to the model as text without
+// a word, and looked accepted. A lone unknown /word is held once and says so;
+// a path or a sentence starting with one is text, as before.
+func TestTypoGuardHoldsALoneUnknownCommand(t *testing.T) {
+	var g typoGuard
+	if h := g.check("/continue"); !strings.Contains(h, "/continue isn't a command") || !strings.Contains(h, "/help") {
+		t.Fatalf("/continue: hint = %q, want it held as not a command", h)
+	}
+	if h := g.check("/continue"); h != "" {
+		t.Fatalf("the same line again was held back: %q", h)
+	}
+	for _, line := range []string{"/etc is full", "/usr/bin/env", "// note", "/model", "/"} {
+		if h := g.check(line); h != "" {
+			t.Errorf("%q held back: %q", line, h)
+		}
+	}
+}

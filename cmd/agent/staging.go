@@ -296,6 +296,8 @@ var cycleRows = map[string]cycleRow{
 		func(s *shadow) { s.cfg.GoalMaxReturns = nextInt(s.cfg.GoalMaxReturns, goalTTLCycle) }},
 	"goal_nudge": {func(s *shadow) string { return strconv.FormatBool(s.cfg.GoalNudge) }, func(s *shadow) { flip(&s.cfg.GoalNudge) }},
 	"risk_check": {func(s *shadow) string { return strconv.FormatBool(s.cfg.RiskCheck) }, func(s *shadow) { flip(&s.cfg.RiskCheck) }},
+	"approval_wait": {func(s *shadow) string { return strconv.Itoa(s.cfg.ApprovalWaitSeconds) },
+		func(s *shadow) { s.cfg.ApprovalWaitSeconds = nextInt(s.cfg.ApprovalWaitSeconds, approvalWaitCycle) }},
 	"reflection": {func(s *shadow) string { return strconv.FormatBool(s.cfg.ReflectDisabled) },
 		func(s *shadow) { flip(&s.cfg.ReflectDisabled) }},
 	"knowledge_retention": {func(s *shadow) string { return strconv.Itoa(s.cfg.KnowledgeRetentionDays) },

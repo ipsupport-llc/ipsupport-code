@@ -277,3 +277,18 @@ func TestAForceDetachedRunsModeIsNotLeftQueued(t *testing.T) {
 		t.Error("the next run's mode was lost to a detached run")
 	}
 }
+
+// The gate's prompt says where a command runs, as the run tool's own does:
+// rm notes.txt in sub deletes sub/notes.txt. It showed only the command.
+func TestTheGatePromptSaysWhereACommandRuns(t *testing.T) {
+	a, pol, ap := gateApp(t, "run.default=allow")
+	a.setMode(modeManual)
+	a.riskGate(pol)(context.Background(), "run", "shell", map[string]any{"command": "rm notes.txt", "cwd": "sub"})
+	if ap.last != "rm notes.txt\n  in: sub" {
+		t.Errorf("prompt detail = %q, want the command and where it runs", ap.last)
+	}
+	a.riskGate(pol)(context.Background(), "run", "shell", map[string]any{"command": "ls", "cwd": "."})
+	if ap.last != "ls" {
+		t.Errorf("prompt detail = %q, want just the command where the session is", ap.last)
+	}
+}

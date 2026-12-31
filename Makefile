@@ -1,6 +1,10 @@
 PKG := ./cmd/agent
 BIN := ipsupport-code
-PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
+PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64 trinix/amd64 trinix/riscv64
+
+# trinix is built by a Go that knows it (packaging/trinix/README.md): its go
+# command. Without one the trinix targets are left out, and said to be.
+TRINIX_GO ?=
 
 # Version stamped into the binary: the current tag, else the short commit.
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -16,6 +20,12 @@ release: ## stripped static binaries for every target into dist/
 	@for p in $(PLATFORMS); do \
 	  set -e; \
 	  os=$${p%/*}; arch=$${p#*/}; ext=$$( [ "$$os" = windows ] && echo .exe || echo ); \
+	  if [ "$$os" = trinix ]; then \
+	    if [ -z "$(TRINIX_GO)" ]; then echo "→ $$os/$$arch left out: no TRINIX_GO"; continue; fi; \
+	    echo "→ $$os/$$arch"; \
+	    GO="$(TRINIX_GO)" VERSION="$(VERSION)" sh packaging/trinix/build.sh $$arch dist/$(BIN)-$$os-$$arch; \
+	    continue; \
+	  fi; \
 	  echo "→ $$os/$$arch"; \
 	  CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags "$(LDFLAGS)" -o dist/$(BIN)-$$os-$$arch$$ext $(PKG); \
 	done

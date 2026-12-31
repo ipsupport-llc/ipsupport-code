@@ -35,12 +35,22 @@ arch=$(uname -m)
 case "$arch" in
   arm64 | aarch64) arch=arm64 ;;
   x86_64 | amd64) arch=amd64 ;;
+  riscv64) arch=riscv64 ;;   # built for trinix only; elsewhere the release has no asset, and that is said
   *) echo "unsupported arch: $arch" >&2; exit 1 ;;
 esac
 case "$os" in
-  darwin | linux) ;;
-  *) echo "this script handles macOS/Linux; for Windows grab the .zip from Releases" >&2; exit 1 ;;
+  darwin | linux | trinix) ;;
+  *) echo "this script handles macOS/Linux/trinix; for Windows grab the .zip from Releases" >&2; exit 1 ;;
 esac
+
+# fetch URL FILE: curl where there is one, else wget (trinix has its own)
+fetch() {
+  if command -v curl >/dev/null 2>&1; then curl -fsSL "$1" -o "$2"; else wget -q -O "$2" "$1"; fi
+}
+
+tmp=$(mktemp -d)
+# trinix's sh has no trap: there the end of the script does it
+trap 'rm -rf "$tmp"' EXIT 2>/dev/null || :
 
 if [ "$TAG" = "latest" ]; then
   api="https://api.github.com/repos/$REPO/releases/latest"
@@ -49,21 +59,19 @@ else
 fi
 
 echo "→ resolving $TAG release for ${os}-${arch}…"
-json=$(curl -fsSL "$api")
+fetch "$api" "$tmp/release.json"
+json=$(cat "$tmp/release.json")
 url=$(printf '%s' "$json" | grep -o "https://[^\"]*_${os}-${arch}\.tar\.gz" | head -n1)
 sums=$(printf '%s' "$json" | grep -o "https://[^\"]*checksums\.txt" | head -n1)
 [ -n "$url" ] || { echo "no ${os}-${arch} asset in the $TAG release" >&2; exit 1; }
-
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
 
 # A release can carry more than one build for a platform — the rolling nightly
 # does while a run swaps its assets, and did for days when stale ones were left
 # behind. checksums.txt names the current build, so install that one rather
 # than whichever the API happens to list first.
 if [ -n "$sums" ]; then
-  curl -fsSL "$sums" -o "$tmp/checksums.txt"
-  want=$(awk -v s="_${os}-${arch}.tar.gz" 'length($2) > length(s) && substr($2, length($2) - length(s) + 1) == s { print $2; exit }' "$tmp/checksums.txt")
+  fetch "$sums" "$tmp/checksums.txt"
+  want=$(sed -n "s/^[0-9a-f]* [ *]\(..*_${os}-${arch}\.tar\.gz\)\$/\1/p" "$tmp/checksums.txt" | head -n1)
   [ -n "$want" ] || { echo "checksums.txt in the $TAG release lists no ${os}-${arch} build" >&2; exit 1; }
   url=$(printf '%s' "$json" | grep -o "https://[^\"]*/${want}" | head -n1)
   [ -n "$url" ] || { echo "the $TAG release has no asset $want" >&2; exit 1; }
@@ -71,14 +79,14 @@ fi
 file=$(basename "$url")
 
 echo "→ downloading $file"
-curl -fsSL "$url" -o "$tmp/$file"
+fetch "$url" "$tmp/$file"
 
 if [ -n "$sums" ]; then
-  expected=$(grep " $file\$" "$tmp/checksums.txt" | awk '{print $1}')
+  expected=$(sed -n "s/^\([0-9a-f]*\) [ *]$file\$/\1/p" "$tmp/checksums.txt")
   if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$tmp/$file" | awk '{print $1}')
+    actual=$(sha256sum "$tmp/$file" | cut -d' ' -f1)
   else
-    actual=$(shasum -a 256 "$tmp/$file" | awk '{print $1}')
+    actual=$(shasum -a 256 "$tmp/$file" | cut -d' ' -f1)
   fi
   [ -n "$expected" ] && [ "$expected" = "$actual" ] && echo "→ checksum OK" ||
     { echo "checksum mismatch for $file" >&2; exit 1; }
@@ -89,6 +97,8 @@ mkdir -p "$(dirname "$DEST")"
 mv "$tmp/ipsupport-code" "$DEST"
 chmod +x "$DEST"
 [ "$os" = darwin ] && xattr -d com.apple.quarantine "$DEST" 2>/dev/null || true
+
+rm -rf "$tmp"
 
 echo "→ installed: $DEST"
 "$DEST" -version

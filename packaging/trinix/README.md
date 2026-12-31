@@ -1,0 +1,19 @@
+# ipsupport-code for trinix
+
+[trinix](https://trinixos.com) is one of the release's platforms, on x86_64 and
+riscv64. Go does not know it, so its binaries are built by a Go that does:
+
+    make release TRINIX_GO=/path/to/go/bin/go
+
+Without `TRINIX_GO` the trinix targets are left out, and the build says so.
+
+- `build.sh` builds one machine's binary. Two builds of one commit are the same
+  bytes.
+- `deps.py` gives trinix to the modules that name their systems one by one
+  (golang.org/x/sys, x/term, bubbletea, ...): copies of them in `dist/`, used
+  through a `go.work`. `go.mod` and the sources stay as they are. When an
+  update of a module moves a file it changes, it stops with the file's name.
+- `overlay/` is what golang.org/x/sys/unix lacks.
+
+On trinix there is no sandbox for `run` (`internal/sandbox`), and no pasting
+of images from the clipboard.

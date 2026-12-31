@@ -6611,7 +6611,7 @@ func TestApprovalDetailFullyVisible(t *testing.T) {
 
 	tall := &tuiModel{bridge: newBridge(), input: textarea.New(), state: stRunning, width: 80, height: 60}
 	tall.Update(approvalMsg(req))
-	if !strings.Contains(rejoin(tall.approvalPanel()), long) {
+	if !strings.Contains(rejoin(tall.approvalPanel(1<<10)), long) {
 		t.Error("the panel must show the whole task when it fits")
 	}
 
@@ -9725,12 +9725,12 @@ func TestTheScoreReachesTheApprovalPromptAndTheCallLine(t *testing.T) {
 
 	// The approval panel (pinned above the Yes/No row), while it waits.
 	m.pending = &approvalReq{kind: "run", detail: "cat ~/.ssh/id_rsa", risk: "possible credential access (0.98)"}
-	if got := strings.Join(m.approvalPanel(), "\n"); !strings.Contains(got, "possible credential access (0.98)") {
+	if got := strings.Join(m.approvalPanel(1<<10), "\n"); !strings.Contains(got, "possible credential access (0.98)") {
 		t.Errorf("the approval panel hides the score:\n%s", got)
 	}
 	// …and a call the scorer said nothing about stays clean.
 	m.pending = &approvalReq{kind: "run", detail: "go test ./..."}
-	if got := strings.Join(m.approvalPanel(), "\n"); strings.Count(got, "⚠") > 1 { // the ⚠ approve header only
+	if got := strings.Join(m.approvalPanel(1<<10), "\n"); strings.Count(got, "⚠") > 1 { // the ⚠ approve header only
 		t.Errorf("an unremarkable call got a score anyway:\n%s", got)
 	}
 

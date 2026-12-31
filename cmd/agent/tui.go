@@ -2672,12 +2672,9 @@ func (m *tuiModel) View() string {
 	}
 
 	frame := lipgloss.NewStyle().Foreground(m.accent)
-	var below []string
+	var subs, below []string
 	if sub := m.renderSubs(); sub != "" { // live sub-agent lines, above the status
-		below = append(below, fitWidth(sub, m.width))
-	}
-	for _, l := range m.approvalPanel() { // what's asked, pinned under the log while it waits
-		below = append(below, fitWidth(l, m.width))
+		subs = append(subs, fitWidth(sub, m.width))
 	}
 	below = append(below, fitWidth(status, m.width))
 	below = append(below, m.thinkingView()...) // ctrl+t: the model's live reasoning text
@@ -2693,6 +2690,16 @@ func (m *tuiModel) View() string {
 		input = cDim.Render(ansi.Strip(input))
 	}
 	below = append(below, m.topRule(frame), input, frame.Render(strings.Repeat("─", m.width)), fitWidth(bottom, m.width))
+	// The approval panel, pinned under the log while it waits, gets what the
+	// rest leaves of the screen less a few rows of log: the input and the
+	// sub-agent/thinking rows grow, and a frame taller than the screen has its
+	// log drawn over. Reported: a tall panel hid the end of the command before.
+	rest := lipgloss.Height(strings.Join(append(slices.Clone(subs), below...), "\n"))
+	var panel []string
+	for _, l := range m.approvalPanel(m.height - 1 - rest - minLogRows) {
+		panel = append(panel, fitWidth(l, m.width))
+	}
+	below = slices.Concat(subs, panel, below)
 
 	var content string
 	switch m.state {
@@ -4057,16 +4064,21 @@ func (m *tuiModel) runCallLines(action, command string, params any, risk string,
 // header, risk, and the request hard-wrapped exactly as it will run, using as
 // many rows as it needs. Focused (↑), the request lights up in the frame
 // color. A request taller than the screen leaves room for is cut here with a
-// count; its full text is in the log as well (see approvalMsg).
-func (m *tuiModel) approvalPanel() []string {
+// count; its full text is in the log as well (see approvalMsg). room is the
+// rows the screen has for the whole panel, rule and head included.
+func (m *tuiModel) approvalPanel(room int) []string {
 	if m.pending == nil {
 		return nil
 	}
 	head, body := m.approvalLines(*m.pending)
-	limit := m.panelRoom()
+	limit := max(min(m.panelRoom(), room-2), 1)
 	if len(body) > limit {
 		more := len(body) - (limit - 1)
-		body = append(body[:limit-1:limit-1], cDim.Render(fmt.Sprintf("    … %d more lines — the whole request is in the log above", more)))
+		note := fmt.Sprintf("    … %d more lines — the whole request is in the log above", more)
+		if m.apHold { // not in the log: it was cut only because the screen is full
+			note = fmt.Sprintf("    … %d more lines don't fit — a taller window, or less in the input, shows them", more)
+		}
+		body = append(body[:limit-1:limit-1], cDim.Render(note))
 	}
 	if m.state == stApprove {
 		hl := lipgloss.NewStyle().Foreground(m.accent).Bold(true)
@@ -4084,6 +4096,9 @@ func (m *tuiModel) approvalPanel() []string {
 func (m *tuiModel) panelRoom() int {
 	return max(3, m.height-12)
 }
+
+// minLogRows is how much of the log the approval panel always leaves in sight.
+const minLogRows = 3
 
 // approvalTooTall reports whether the request needs more rows than the panel
 // gives it — then its full text goes to the log as well.

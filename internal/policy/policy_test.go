@@ -665,7 +665,7 @@ func TestWindowsFloor(t *testing.T) {
 		"r`m -r x", "Remove-`Item x -Recurse", `r""m -r x`, `r''m -r x`, // PowerShell drops ` and quotes
 		"d^el /s x", "r^d /s x", // cmd drops ^
 		"rm.exe --recursive x", "rm.exe --r x", "rm --rec x", // Git's rm takes GNU prefixes
-		"rm.exe --recursive=true x", "rm.exe -vfr x", "rm.exe -fqr x", // …=value, and longer clusters
+		"rm.exe --recursive=true x", "rm.exe -vfr x", "rm.exe -dvfR x", // …=value, and longer clusters
 		`"C:\Program Files\Git\usr\bin\rm.exe" -rf x`, `& "C:\Program Files\Git\usr\bin\rm.exe" -rf x`, // a quoted path with a space
 	} {
 		if got := e.Run(cmd); got != Deny {
@@ -673,7 +673,8 @@ func TestWindowsFloor(t *testing.T) {
 		}
 	}
 	for _, cmd := range []string{"Remove-Item x -Force", "rm -Force x", "del x", "rd emptydir", "Get-ChildItem -Recurse",
-		"Remove-Item x -Verbose -ErrorAction Stop", "rm -fo x", `Remove-Item 'C:\Program Files\x\old.log'`} {
+		"Remove-Item x -Verbose -ErrorAction Stop", "rm -fo x", `Remove-Item 'C:\Program Files\x\old.log'`,
+		"Remove-Item -LiteralPath x", "rm x -Confirm:$false", "del -Filter *.tmp", "Remove-Item x -UseTransaction", "ri x -cr $c"} {
 		if got := e.Run(cmd); got == Deny {
 			t.Errorf("Run(%q) = Deny; only a recursive delete is the floor", cmd)
 		}

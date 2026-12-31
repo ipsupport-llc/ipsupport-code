@@ -420,17 +420,12 @@ func windowsUnescape(word string) string {
 	}, word)
 }
 
-// windowsKeepParams are Remove-Item's parameters (common ones included) with
-// an r in their name that don't recurse: -Force, -Verbose, -ErrorAction...
-var windowsKeepParams = []string{"force", "credential", "stream", "verbose", "progressaction",
-	"erroraction", "errorvariable", "warningaction", "warningvariable", "informationaction",
-	"informationvariable", "outvariable", "outbuffer", "pipelinevariable"}
-
 // windowsRecursive: -Recurse in any PowerShell prefix (-r, -rec,
-// -Recurse:$true), a short POSIX cluster with an r or --recursive in any
-// prefix for Git's rm.exe (-fr, -vfr, --rec, --recursive=true), or cmd's /s,
-// also inside a run of switches like /s/q. A single-dash word with an r is
-// recursion unless it starts a parameter that isn't: -Force, -Verbose.
+// -Recurse:$true), a cluster of rm's own short flags with an r or
+// --recursive in any prefix for Git's rm.exe (-fr, -vfR, --rec,
+// --recursive=true), or cmd's /s, also inside a run of switches like /s/q.
+// -Force, -Filter, -LiteralPath, -Confirm are not: a parameter with an r in
+// its name is not recursion.
 func windowsRecursive(args []string) bool {
 	for _, a := range args {
 		a = strings.ToLower(windowsUnescape(a))
@@ -443,7 +438,7 @@ func windowsRecursive(args []string) bool {
 		}
 		if name, ok := strings.CutPrefix(a, "-"); ok {
 			name, _, _ = strings.Cut(name, ":")
-			if strings.Contains(name, "r") && !slices.ContainsFunc(windowsKeepParams, func(p string) bool { return strings.HasPrefix(p, name) }) {
+			if name != "" && (strings.HasPrefix("recurse", name) || strings.Contains(name, "r") && strings.Trim(name, "dfirv") == "") {
 				return true
 			}
 		}

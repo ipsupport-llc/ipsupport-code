@@ -127,6 +127,11 @@ type tuiModel struct {
 	busyMsg       string     // status label while running non-task work (update/compact/model); "" = a model task ("thinking")
 	subs          []*liveSub // sub-agents running right now, one live status line each
 	showThinking  bool       // ctrl+t toggled: show the model's live reasoning text while stRunning
+	// lastKeyAt is when the previous key arrived. Windows Terminal has no
+	// bracketed paste: a paste comes in as keystrokes, its newlines as Enter.
+	// An Enter hard on the heels of another key is part of a paste — a
+	// newline, not "send" (see pasteBurst).
+	lastKeyAt time.Time
 
 	// sub-agent profile manager (stAgents): a list + a provider→model→name builder
 	agPhase     agentPhase
@@ -948,6 +953,27 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// pasteGap is how close behind the previous key an Enter must come to count
+// as part of a paste. Nobody types a letter and Enter 25ms apart; a pasted
+// burst arrives in well under 1ms per key. A var so tests can set it.
+var pasteGap = 25 * time.Millisecond
+
+// pasteBurst reports whether k is an Enter inside a paste, which should then
+// be a newline in the input, not "send". Reported: on Windows Terminal a
+// multi-line paste was sent at its first line break, and the model acted on
+// half a message. Windows has no bracketed paste there — the paste arrives
+// as plain keystrokes, its line breaks as Enter — so the only tell is speed.
+// Only while typing (idle or running); panels and prompts keep their Enter.
+func (m *tuiModel) pasteBurst(k tea.KeyMsg) bool {
+	now := time.Now()
+	prev := m.lastKeyAt
+	m.lastKeyAt = now
+	if k.Type != tea.KeyEnter || k.Alt || prev.IsZero() || now.Sub(prev) >= pasteGap {
+		return false
+	}
+	return m.state == stIdle || m.state == stRunning
+}
+
 // insertedText returns the text a hand-rolled single-line field (one that
 // doesn't use the textarea widget) should insert for k, or ok=false if k isn't
 // printable input. A bracketed paste arrives as ONE KeyMsg of Type KeyRunes
@@ -966,6 +992,10 @@ func insertedText(k tea.KeyMsg) (string, bool) {
 }
 
 func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.pasteBurst(k) {
+		m.input.InsertString("\n")
+		return m, nil
+	}
 	if m.chordX && k.String() != "ctrl+s" && k.String() != "ctrl+x" {
 		m.chordX = false // ctrl+x is answered by the very next key or not at all
 	}

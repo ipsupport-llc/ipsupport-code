@@ -296,7 +296,7 @@ func looksLikeArgValue(s string) bool {
 // ask-default is the real backstop when allow-globs aren't set.
 func dangerousSegment(seg string) bool {
 	if windowsShell { // PowerShell and cmd quote and escape differently (` is an escape there)
-		return dangerousArgv(strings.Fields(seg), 0)
+		return dangerousArgv(windowsFields(seg), 0)
 	}
 	return dangerousArgv(shellFields(seg), 0)
 }
@@ -378,6 +378,36 @@ func windowsBase(word string) string {
 	return word
 }
 
+// windowsFields splits a command into words on blanks outside quotes, so a
+// quoted program path with a space ("C:\Program Files\Git\usr\bin\rm.exe")
+// stays one word.
+func windowsFields(s string) []string {
+	var out []string
+	var b strings.Builder
+	var quote rune
+	for _, r := range s {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			}
+		case r == '"' || r == '\'':
+			quote = r
+		case r == ' ' || r == '\t' || r == '\n':
+			if b.Len() > 0 {
+				out = append(out, b.String())
+				b.Reset()
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if b.Len() > 0 {
+		out = append(out, b.String())
+	}
+	return out
+}
+
 // windowsUnescape drops what PowerShell and cmd remove from a word before
 // running it: the backtick and caret escapes and quotes. More is dropped than
 // either shell would, which can only make the floor stricter.
@@ -390,18 +420,32 @@ func windowsUnescape(word string) string {
 	}, word)
 }
 
-// windowsRecursive: -Recurse in any unambiguous PowerShell prefix (-r, -rec,
-// -Recurse:$true), a short POSIX cluster or --recursive in any prefix for
-// Git's rm.exe (-fr, -Rf, --rec), or cmd's /s, also inside a run of switches
-// like /s/q. -Force is not one: a long option with an r in it is not recursion.
+// windowsKeepParams are Remove-Item's parameters (common ones included) with
+// an r in their name that don't recurse: -Force, -Verbose, -ErrorAction...
+var windowsKeepParams = []string{"force", "credential", "stream", "verbose", "progressaction",
+	"erroraction", "errorvariable", "warningaction", "warningvariable", "informationaction",
+	"informationvariable", "outvariable", "outbuffer", "pipelinevariable"}
+
+// windowsRecursive: -Recurse in any PowerShell prefix (-r, -rec,
+// -Recurse:$true), a short POSIX cluster with an r or --recursive in any
+// prefix for Git's rm.exe (-fr, -vfr, --rec, --recursive=true), or cmd's /s,
+// also inside a run of switches like /s/q. A single-dash word with an r is
+// recursion unless it starts a parameter that isn't: -Force, -Verbose.
 func windowsRecursive(args []string) bool {
 	for _, a := range args {
 		a = strings.ToLower(windowsUnescape(a))
-		if strings.HasPrefix(a, "-r") || (len(a) <= 3 && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "r")) {
-			return true
+		if name, ok := strings.CutPrefix(a, "--"); ok {
+			name, _, _ = strings.Cut(name, "=")
+			if name != "" && strings.HasPrefix("recursive", name) {
+				return true
+			}
+			continue
 		}
-		if name := strings.TrimPrefix(a, "--"); name != a && name != "" && strings.HasPrefix("recursive", name) {
-			return true
+		if name, ok := strings.CutPrefix(a, "-"); ok {
+			name, _, _ = strings.Cut(name, ":")
+			if strings.Contains(name, "r") && !slices.ContainsFunc(windowsKeepParams, func(p string) bool { return strings.HasPrefix(p, name) }) {
+				return true
+			}
 		}
 		if strings.HasPrefix(a, "/") && slices.Contains(strings.Split(a[1:], "/"), "s") {
 			return true

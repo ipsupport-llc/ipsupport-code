@@ -2299,6 +2299,27 @@ func (a *app) setGoalNudge(on bool) error {
 	return nil
 }
 
+// setApprovalWait sets how long an approval prompt waits before it is a no,
+// persists it, and applies it from the next prompt on.
+func (a *app) setApprovalWait(sec int) error {
+	if err := config.SaveApprovalWait(sec); err != nil {
+		return err
+	}
+	a.cfg.ApprovalWaitSeconds = sec
+	applyApprovalWait(sec)
+	return nil
+}
+
+// applyApprovalWait sets approvalTimeout from approval_wait_seconds. 0 leaves
+// whatever is set (the built-in 2m, or a test's own value). At most a day: a
+// larger number of seconds overflowed into a negative wait, which denied every
+// prompt at once.
+func applyApprovalWait(sec int) {
+	if sec > 0 {
+		approvalTimeout = time.Duration(min(sec, 24*60*60)) * time.Second
+	}
+}
+
 // setRiskCheck turns the risk check's asking on or off, and persists it. The
 // scorer keeps scoring either way.
 func (a *app) setRiskCheck(on bool) error {
@@ -2484,8 +2505,10 @@ func (a *app) completePath(prefix string) (string, []string) {
 			}
 			return nil
 		}
-		if rel, e := filepath.Rel(base, p); e == nil && strings.HasPrefix(rel, prefix) {
-			matches = append(matches, rel)
+		// Forward slashes on every system: that is what the user types after @,
+		// and the file tool reads either kind on Windows.
+		if rel, e := filepath.Rel(base, p); e == nil && strings.HasPrefix(filepath.ToSlash(rel), prefix) {
+			matches = append(matches, filepath.ToSlash(rel))
 			if len(matches) >= 200 {
 				return filepath.SkipAll
 			}
@@ -3694,8 +3717,9 @@ func (a *app) wire() error {
 	if !a.readOnly {                                                                 // a throwaway session leaves nothing behind
 		a.ag.SetArchiver(&sessionArchiver{path: a.archivePath()})
 	}
-	a.ensureShadow()                                           // once per process, here on the wiring goroutine
-	a.riskGateOn.Store(a.cfg.RiskCheck)                        // read by tool goroutines, never a.cfg there
+	a.ensureShadow()                    // once per process, here on the wiring goroutine
+	a.riskGateOn.Store(a.cfg.RiskCheck) // read by tool goroutines, never a.cfg there
+	applyApprovalWait(a.cfg.ApprovalWaitSeconds)
 	a.ag.SetSpawnDirKey(a.spawnWorkKey)                        // parallel spawns only where they can't share files
 	a.ag.SetRiskObserver(a.riskObserver(pol, a.cfg.Run.Shell)) // risk scoring
 	a.ag.SetCallGate(a.riskGate(pol))                          // a flagged call stops for a person

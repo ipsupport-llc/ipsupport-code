@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,17 +46,18 @@ func TestRunAppliesCmdWrapper(t *testing.T) {
 	}
 	var gotName string
 	var gotArgs []string
+	wantName, wantArgs := Shell("").argv("echo original") // sh -c off Windows, PowerShell on it
 	wrap := func(name string, args []string) (string, []string) {
 		gotName, gotArgs = name, args
-		return "sh", []string{"-c", "echo WRAPPED"} // rewrite the command entirely
+		return Shell("").argv("echo WRAPPED") // rewrite the command entirely
 	}
 	tl := NewRun(e, yes(), 0, 0, "", wrap)
 	r := tl.Call(context.Background(), "shell", map[string]any{"command": "echo original"})
 	if r.IsError || !strings.Contains(r.Content, "WRAPPED") || strings.Contains(r.Content, "original") {
 		t.Errorf("wrapper not applied: %+v", r)
 	}
-	if gotName != "sh" || len(gotArgs) != 2 || gotArgs[1] != "echo original" {
-		t.Errorf("wrapper saw %s %v, want sh [-c echo original]", gotName, gotArgs)
+	if gotName != wantName || !slices.Equal(gotArgs, wantArgs) {
+		t.Errorf("wrapper saw %s %v, want %s %v", gotName, gotArgs, wantName, wantArgs)
 	}
 }
 
@@ -74,11 +76,26 @@ func TestRunReturnsWhenChildHoldsPipe(t *testing.T) {
 	}
 }
 
+// A per-call timeout raises the configured one, and never lowers it.
+// Reported: run.timeout_seconds at 5m, yet commands died at 2m — the model
+// sent "timeout":120 and it replaced the setting.
 func TestRunPerCallTimeout(t *testing.T) {
-	tl := runToolFor(t, t.TempDir(), "allow", yes(), nil)
-	r := tl.Call(context.Background(), "shell", map[string]any{"command": "sleep 3", "timeout": 1})
-	if !r.IsError || !strings.Contains(r.Content, "timed out") {
-		t.Errorf("sleep 3 with timeout=1 = %+v, want a timeout error", r)
+	c := config.Default()
+	c.Workspace = t.TempDir()
+	c.File = config.FilePolicy{Default: "allow", Jail: "."}
+	c.Run = config.RunPolicy{Default: "allow"}
+	e, err := policy.New(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tl := NewRun(e, yes(), 1*time.Second, 0, "") // 1s from config
+	if r := tl.Call(context.Background(), "shell", map[string]any{"command": "sleep 2", "timeout": 5}); r.IsError {
+		t.Errorf("sleep 2 with timeout=5 over a 1s default = %+v, want it to finish (raised)", r)
+	}
+
+	tl = NewRun(e, yes(), 5*time.Second, 0, "") // 5s from config
+	if r := tl.Call(context.Background(), "shell", map[string]any{"command": "sleep 2", "timeout": 1}); r.IsError {
+		t.Errorf("sleep 2 with timeout=1 under a 5s default = %+v, want it to finish (not lowered)", r)
 	}
 }
 

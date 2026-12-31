@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -4392,6 +4393,10 @@ func TestHistoryCapNeverLeavesAnAnswerFirst(t *testing.T) {
 // same files. Two spawns with no dir both work in the session's checkout, and
 // side by side they could overwrite each other's edits.
 func TestParallelSpawnsOnlyInSeparateDirectories(t *testing.T) {
+	abs := "/srv/b"
+	if runtime.GOOS == "windows" {
+		abs = `C:\srv\b` // without a drive a path is not absolute there
+	}
 	cases := []struct {
 		name     string
 		dirs     []string
@@ -4402,7 +4407,7 @@ func TestParallelSpawnsOnlyInSeparateDirectories(t *testing.T) {
 		{"one here, one named the same", []string{"", "."}, false, false},
 		{"separate dirs", []string{"svc/a", "svc/b"}, false, true},
 		{"one inside the other", []string{"svc", "svc/b"}, false, false},
-		{"relative and absolute", []string{"svc/a", "/srv/b"}, false, false},
+		{"relative and absolute", []string{"svc/a", abs}, false, false},
 		{"plan mode, both here", []string{"", ""}, true, true},
 	}
 	for _, tc := range cases {

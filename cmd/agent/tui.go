@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -127,6 +128,27 @@ type tuiModel struct {
 	busyMsg       string     // status label while running non-task work (update/compact/model); "" = a model task ("thinking")
 	subs          []*liveSub // sub-agents running right now, one live status line each
 	showThinking  bool       // ctrl+t toggled: show the model's live reasoning text while stRunning
+	// lastKeyAt is when the previous key arrived. Windows Terminal has no
+	// bracketed paste: a paste comes in as keystrokes, its newlines as Enter.
+	// An Enter hard on the heels of another key is part of a paste — a
+	// newline, not "send" (see pasteBurst).
+	lastKeyAt time.Time
+	// A shell call waiting for approval is shown in the footer panel only; the
+	// log gets it once answered, "run shell" green (allowed) or red (denied).
+	// Events and approvals come on separate channels, in either order, so:
+	// runCalls are the last run calls drawn in the log, for one that landed
+	// before its approval to be taken back out; apHold says the pending
+	// approval's call is held; apCall is that call once it is in hand; and
+	// lateCall is the detail of a call answered before it arrived.
+	runCalls []*callRef
+	apHold   bool
+	apCall   *uiEvent
+	lateCall string
+	// apLogged is whether the pending request went to the log whole, so the
+	// panel may say so when it cuts it; apLogEnd is where that copy ends, so
+	// a log cleared under it is noticed.
+	apLogged bool
+	apLogEnd int
 
 	// sub-agent profile manager (stAgents): a list + a provider→model→name builder
 	agPhase     agentPhase
@@ -155,6 +177,20 @@ type liveSub struct {
 	label    string // "profile · dir"
 	activity string // what it's doing right now
 	steps    int
+}
+
+// callRef is a shell or web call drawn in the log, kept so it can be drawn
+// again: when its result comes (its words turn green or red) and when a newer
+// call comes (it dims). start/rows and outStart/out are where its call and
+// its output are in m.history, as last drawn.
+type callRef struct {
+	e        uiEvent
+	start    int
+	rows     []string
+	obs      *uiEvent // its result, once in
+	outStart int
+	out      []string
+	denied   bool
 }
 
 const defaultPlaceholder = "type a task, or /help"
@@ -597,6 +633,7 @@ var tuiDebugTiming = os.Getenv("IPSUPPORT_DEBUG_TIMING") != ""
 const tuiDebugTimingThreshold = 15 * time.Millisecond
 
 func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	defer m.keepPendingReadable()
 	if tuiDebugTiming {
 		start := time.Now()
 		defer func() {
@@ -673,7 +710,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if e.kind == "steer" {
 				m.steerDelivered(e)
 			}
-			m.push(m.renderEvent(e)...)
+			if !m.routeCall(e) && !m.routeResult(e) {
+				m.push(m.renderEvent(e)...)
+			}
 			if e.kind == "final" {
 				m.subs = nil // a stray sub-agent line can't outlive the task
 				if sug, _ := e.fields["suggest"].(string); strings.TrimSpace(sug) != "" {
@@ -696,27 +735,33 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.approveBy = time.Now().Add(approvalTimeout)
 		// Do NOT fetch the next approval yet — that would overwrite m.pending and
 		// orphan this one's reply channel (a hang when the model batches calls).
-		// Multi-line: the head on the ⚠ line, extra detail lines (e.g. the FULL
-		// task of a sub-agent/external launch) pushed raw so they soft-wrap, and
-		// the keys on their own line — nothing is truncated out of sight.
-		lines := strings.Split(req.detail, "\n")
-		head := cToolCall.Render("  ⚠ approve "+req.kind+": ") + lines[0]
-		if req.risk != "" {
-			head += cErr.Render("   ⚠ " + req.risk)
+		// What is being ASKED lives in the approval panel pinned at the bottom
+		// of the screen (approvalPanel), in full, for as long as it waits —
+		// however far the log has scrolled. A shell call is not in the log
+		// meanwhile: if it landed there first it is taken back out, and it goes
+		// in once answered, "run shell" green or red (logAnswer). Reported: the
+		// command showed in the log, the panel and the answer line, three times.
+		// A request taller than the panel can show goes to the log as well,
+		// whole, so none of it is out of reach.
+		m.apCall, m.lateCall = nil, ""
+		tall := m.approvalTooTall(req)
+		m.apHold = req.kind == "run" && !tall
+		switch {
+		case m.apHold:
+			m.takeBackRunCall(req.detail)
+		case tall:
+			// In full, a run call too: its own entry in the log stops at
+			// maxRunCallLines, and the panel says the whole request is here
+			// (found by review: a long script's tail showed nowhere).
+			m.logPending()
 		}
-		m.push(head)
-		m.pushLines(lines[1:])
-		m.push(cDim.Render("    y approve · n deny · a allow all " + categoryLabel(approvalCategory(req.kind)) + " this session" + flaggedToo(req.risk) + " · ↑ Yes/No · or keep typing · no answer in " + approvalWait() + " is a no"))
-		// Go modal by default: a bare y/n/a/enter answers it, and nothing else
-		// leaks half-typed into the chat input while it's waiting. esc drops back
-		// to typing if you want to steer/queue something instead (the approval
-		// stays pending either way). Only from the plain running view — a
-		// dedicated panel (config/agents/rewind/...) already shows its own
-		// "approval waiting behind this" indicator and keeps its own state.
-		if m.state == stRunning {
-			m.preApprove = m.state
-			m.state = stApprove
-		}
+		m.apLogged = tall
+		//
+		// The prompt does NOT take the keyboard: the input stays live, and a
+		// y/n/a typed there is text. ↑ moves focus to the prompt (the input
+		// greys out); only then do y/n/a/enter answer, and esc goes back.
+		// Reported: auto-focusing the prompt left typing one stray letter away
+		// from answering it.
 		return m, nil
 
 	case imagePastedMsg:
@@ -948,6 +993,35 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// pasteGap is how close behind the previous key an Enter must come to count
+// as part of a paste. Nobody types a letter and Enter 25ms apart; a pasted
+// burst arrives in well under 1ms per key. Windows only: other terminals send
+// a bracketed paste, one key carrying every line, and a quick Enter there is
+// the user's own (Tab to take a suggestion, then Enter; found by review). A
+// var so tests can set it.
+var pasteGap = func() time.Duration {
+	if runtime.GOOS == "windows" {
+		return 25 * time.Millisecond
+	}
+	return 0
+}()
+
+// pasteBurst reports whether k is an Enter inside a paste, which should then
+// be a newline in the input, not "send". Reported: on Windows Terminal a
+// multi-line paste was sent at its first line break, and the model acted on
+// half a message. Windows has no bracketed paste there — the paste arrives
+// as plain keystrokes, its line breaks as Enter — so the only tell is speed.
+// Only while typing (idle or running); panels and prompts keep their Enter.
+func (m *tuiModel) pasteBurst(k tea.KeyMsg) bool {
+	now := time.Now()
+	prev := m.lastKeyAt
+	m.lastKeyAt = now
+	if k.Type != tea.KeyEnter || k.Alt || prev.IsZero() || now.Sub(prev) >= pasteGap {
+		return false
+	}
+	return m.state == stIdle || m.state == stRunning
+}
+
 // insertedText returns the text a hand-rolled single-line field (one that
 // doesn't use the textarea widget) should insert for k, or ok=false if k isn't
 // printable input. A bracketed paste arrives as ONE KeyMsg of Type KeyRunes
@@ -966,6 +1040,10 @@ func insertedText(k tea.KeyMsg) (string, bool) {
 }
 
 func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.pasteBurst(k) {
+		m.input.InsertString("\n")
+		return m, nil
+	}
 	if m.chordX && k.String() != "ctrl+s" && k.String() != "ctrl+x" {
 		m.chordX = false // ctrl+x is answered by the very next key or not at all
 	}
@@ -1048,9 +1126,7 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// idle/running screens: inside a panel (e.g. /config over a task) ↑ must keep
 	// moving the cursor — esc the panel first, then answer.
 	if m.pending != nil && (m.state == stRunning || m.state == stIdle) && k.String() == "up" {
-		m.preApprove = m.state
-		m.state = stApprove
-		m.approveChoice = true
+		m.focusApproval()
 		return m, nil
 	}
 
@@ -1179,8 +1255,13 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Answer the prompt, then (and only then) wait for the next queued
 		// approval — keeps exactly one reader, so none get overwritten.
 		switch k.String() {
-		case "left", "right", "up", "down", "tab":
+		case "left", "right", "tab":
 			m.approveChoice = !m.approveChoice // toggle Yes/No
+			return m, nil
+		case "up": // already here
+			return m, nil
+		case "down": // the way ↑ came in: back to typing, nothing decided
+			m.unfocusApproval()
 			return m, nil
 		case "y", "Y":
 			model, cmd := m.resolveApproval(true)
@@ -1195,7 +1276,7 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			model, cmd := m.resolveApproval(m.approveChoice)
 			return model, tea.Batch(cmd, m.waitApproval())
 		case "esc":
-			m.state = m.preApprove // back to typing; the approval stays pending
+			m.unfocusApproval() // back to typing; the approval stays pending
 			return m, nil
 		}
 		return m, nil // ignore other keys; keep showing the prompt
@@ -1228,23 +1309,9 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "ctrl+x":
 			m.chordX = true
 			return m, nil
-		case "y", "Y", "n", "N", "a", "A":
-			// Answer a pending approval directly — but only with an empty input, so
-			// typing a word starting with y/n/a mid-sentence still just types.
-			if m.pending != nil && strings.TrimSpace(m.input.Value()) == "" {
-				var model tea.Model
-				var cmd tea.Cmd
-				switch k.String() {
-				case "a", "A":
-					model, cmd = m.approveSession()
-				default:
-					model, cmd = m.resolveApproval(k.String() == "y" || k.String() == "Y")
-				}
-				return model, tea.Batch(cmd, m.waitApproval())
-			}
-			var cmd tea.Cmd
-			m.input, cmd = m.input.Update(k)
-			return m, cmd
+		// No bare y/n/a here: a pending approval is answered only from the
+		// prompt (↑ first). A letter typed at the input is text — a "y" meant
+		// for the chat must never run a command.
 		case "esc":
 			return m.cancelRun()
 		case "enter":
@@ -1582,6 +1649,7 @@ func (m *tuiModel) cancelRun() (tea.Model, tea.Cmd) {
 		if m.pending.dismiss != nil {
 			close(m.pending.dismiss)
 		}
+		m.logAnswer(*m.pending, false, "cancelled with the task")
 		m.pending = nil
 		return m, m.waitApproval()
 	}
@@ -1625,12 +1693,8 @@ func (m *tuiModel) resolveApproval(ok bool) (tea.Model, tea.Cmd) {
 	m.state = m.preApprove
 	if m.pending != nil {
 		m.pending.reply <- ok
+		m.logAnswer(*m.pending, ok, "")
 		m.pending = nil
-		verdict := cErr.Render("denied")
-		if ok {
-			verdict = cOk.Render("allowed")
-		}
-		m.push(cDim.Render("  → ") + verdict)
 	}
 	if model, cmd, drained := m.finalizeTaskDoneAway(); drained {
 		return model, cmd
@@ -1648,8 +1712,8 @@ func (m *tuiModel) expireApproval() (tea.Model, tea.Cmd) {
 	if m.pending.expire != nil {
 		close(m.pending.expire)
 	}
+	m.logAnswer(*m.pending, false, "no answer in "+approvalWait()+" — the task goes on without it")
 	m.pending = nil
-	m.push(cDim.Render("  → ") + cErr.Render("denied") + cDim.Render(" · no answer in "+approvalWait()+" — the task goes on without it"))
 	// A task that finished behind the prompt is finalized now — also when esc
 	// had dropped back to typing, or nothing ever would — but one that finished
 	// behind a panel waits for the panel to close, as it would have.
@@ -1684,8 +1748,8 @@ func (m *tuiModel) approveSession() (tea.Model, tea.Cmd) {
 	}
 	m.state = m.preApprove
 	m.pending.reply <- true
+	m.logAnswer(*m.pending, true, "won't ask about "+cat+" again this session")
 	m.pending = nil
-	m.push(cDim.Render("  → ") + cOk.Render("allowed") + cDim.Render(" · won't ask about "+cat+" again this session"))
 	if model, cmd, drained := m.finalizeTaskDoneAway(); drained {
 		return model, cmd
 	}
@@ -2260,11 +2324,13 @@ func (m *tuiModel) rename(name string) {
 }
 
 // setSuggestion shows a model-proposed next step (parsed from the final answer's
-// NEXT: line) as Tab-acceptable ghost text plus a visible hint line.
+// NEXT: line) as Tab-acceptable ghost text in the empty input — and only there.
+// It used to be printed into the log as well ("✦ next: … (Tab)"), where it
+// stayed for good after the suggestion was taken or the next task had begun.
+// The ghost text goes as soon as either happens.
 func (m *tuiModel) setSuggestion(text string) {
 	m.suggestion = text
-	m.input.Placeholder = text + "   (Tab to accept)"
-	m.push(cDim.Render("  ✦ next: ") + m.accentBold().Render(text) + cDim.Render("   (Tab)"))
+	m.input.Placeholder = "✦ next: " + text + "   (Tab to accept)"
 }
 
 // startUpdate self-updates from GitHub in the background. An optional
@@ -2541,7 +2607,7 @@ func (m *tuiModel) View() string {
 		// Waiting for a keypress (though you can keep typing) — same unmissable
 		// badge as RESUME GOAL / PLAN READY, not a dim line indistinguishable from
 		// the routine "⚙ run shell" / "⚙ file write" tool-call chatter above it.
-		status = m.attention("⚠ APPROVAL NEEDED") + cDim.Render(" — y approve · n deny · a allow-session · ↑ Yes/No · or keep typing") + m.approvalLeft()
+		status = m.attention("⚠ APPROVAL NEEDED") + cDim.Render(" — ↑ to answer (y / n / a) · typing goes to the input") + m.approvalLeft()
 	case m.state == stRunning:
 		if m.retry != nil {
 			remain := time.Until(m.retry.until).Truncate(100 * time.Millisecond)
@@ -2609,7 +2675,7 @@ func (m *tuiModel) View() string {
 	bottom := m.modeLine()
 	switch {
 	case m.state == stApprove:
-		bottom = cDim.Render("  ←→ select · enter confirm · y/n shortcut · esc back to typing")
+		bottom = cDim.Render("  y approve · n deny · a allow session · ←→ + enter · esc back to typing")
 	case m.pending != nil:
 		bottom = m.modeLine() + cDim.Render("  · ↑ to answer the approval")
 	case m.state == stRunning:
@@ -2622,7 +2688,37 @@ func (m *tuiModel) View() string {
 		bottom = cDim.Render("  ↑↓ move · enter rewind here · esc cancel")
 	}
 
-	content := m.vp.View()
+	frame := lipgloss.NewStyle().Foreground(m.accent)
+	var subs, below []string
+	if sub := m.renderSubs(); sub != "" { // live sub-agent lines, above the status
+		subs = append(subs, fitWidth(sub, m.width))
+	}
+	below = append(below, fitWidth(status, m.width))
+	below = append(below, m.thinkingView()...) // ctrl+t: the model's live reasoning text
+	for _, l := range m.steerView() {          // /btw asides, pinned above the input
+		below = append(below, fitWidth(l, m.width))
+	}
+	below = append(below, m.queuedView()...) // pinned just above the input
+	input := m.input.View()
+	if m.state == stApprove {
+		// Only ↑ gets here (the prompt never takes focus by itself). The keys
+		// answer the prompt now, not the input: grey it out, typed text and
+		// all, and drop its cursor so it doesn't look live. esc brings it back.
+		input = cDim.Render(ansi.Strip(input))
+	}
+	below = append(below, m.topRule(frame), input, frame.Render(strings.Repeat("─", m.width)), fitWidth(bottom, m.width))
+	// The approval panel, pinned under the log while it waits, gets what the
+	// rest leaves of the screen less a few rows of log: the input and the
+	// sub-agent/thinking rows grow, and a frame taller than the screen has its
+	// log drawn over. Reported: a tall panel hid the end of the command before.
+	rest := lipgloss.Height(strings.Join(append(slices.Clone(subs), below...), "\n"))
+	var panel []string
+	for _, l := range m.approvalPanel(m.height - 1 - rest - minLogRows) {
+		panel = append(panel, fitWidth(l, m.width))
+	}
+	below = slices.Concat(subs, panel, below)
+
+	var content string
 	switch m.state {
 	case stConfig:
 		content = m.renderConfigPanel()
@@ -2634,17 +2730,21 @@ func (m *tuiModel) View() string {
 		content = m.renderPickPanel()
 	case stRewind:
 		content = m.renderRewindPanel()
+	default:
+		// The log gets what the rows below leave of the screen (less the one
+		// row of margin), measured — viewportHeight only knows the queue and
+		// the input, not the sub-agent, thinking and /btw rows. A frame taller
+		// than the screen has its log's last rows drawn over.
+		if h := max(m.height-1-lipgloss.Height(strings.Join(below, "\n")), 1); m.height > 0 && h != m.vp.Height {
+			atBottom := m.vp.AtBottom()
+			m.vp.Height = h
+			if atBottom {
+				m.vp.GotoBottom()
+			}
+		}
+		content = m.vp.View()
 	}
-	frame := lipgloss.NewStyle().Foreground(m.accent)
-	parts := []string{content}
-	if sub := m.renderSubs(); sub != "" { // live sub-agent lines, above the status
-		parts = append(parts, sub)
-	}
-	parts = append(parts, status)
-	parts = append(parts, m.thinkingView()...) // ctrl+t: the model's live reasoning text
-	parts = append(parts, m.steerView()...)    // /btw asides, pinned above the input
-	parts = append(parts, m.queuedView()...)   // pinned just above the input
-	parts = append(parts, m.topRule(frame), m.input.View(), frame.Render(strings.Repeat("─", m.width)), bottom)
+	parts := append([]string{content}, below...)
 	// No carriage return may reach the terminal. Lines are padded to the
 	// terminal's width, and a \r sends the cursor back so the padding blanks the
 	// text instead of following it. Every line a Windows program prints, and
@@ -2652,24 +2752,47 @@ func (m *tuiModel) View() string {
 	return strings.ReplaceAll(strings.Join(parts, "\n"), "\r", "")
 }
 
-// approvePrompt renders the Yes/No selector shown while answering an approval.
+// approvePrompt renders the Yes/No selector shown while answering an approval,
+// on ONE row no wider than the terminal, right under the approval panel. It
+// used to be ~160 columns whatever the width: on Windows that row wrapped,
+// the frame came out taller than the screen, and the selector was drawn over
+// the command. Nor does it repeat the request: the panel just above shows it
+// whole, with its kind and risk. When room runs out the hints shorten, then
+// go; Yes/No and the countdown always stay.
 func (m *tuiModel) approvePrompt() string {
-	detail := ""
-	if m.pending != nil {
-		// One status line — clip; the full request (incl. a long task) is already
-		// in the log from the approvalMsg push.
-		detail = m.pending.kind + " " + oneLine(m.pending.detail, 70)
-		if m.pending.risk != "" {
-			detail += cErr.Render("  ⚠ " + m.pending.risk)
-		}
-	}
 	yes, no := cDim.Render("  Yes  "), cDim.Render("  No  ")
 	if m.approveChoice {
 		yes = cOk.Bold(true).Render("  ▸Yes  ")
 	} else {
 		no = cErr.Bold(true).Render("  ▸No  ")
 	}
-	return m.attention("⚠ APPROVE") + " " + detail + "  " + yes + no + cDim.Render("  (a = allow all this session)") + m.approvalLeft()
+	head, left := m.attention("⚠ APPROVE")+yes+no, m.approvalLeft()
+	w := m.width
+	if w <= 0 {
+		w = 160
+	}
+	for _, hint := range []string{"  (a = allow all this session · ↓ back)", "  (a = all · ↓ back)", ""} {
+		if row := head + cDim.Render(hint) + left; lipgloss.Width(row) <= w {
+			return row
+		}
+	}
+	return fitWidth(head+left, w)
+}
+
+// fitWidth clips every line of s to w display columns. A line wider than the
+// terminal wraps there, the frame comes out taller than the layout counted,
+// and the rows below get drawn over the log.
+func fitWidth(s string, w int) string {
+	if w <= 0 {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		if ansi.StringWidth(l) > w {
+			lines[i] = ansi.Truncate(l, w, "…")
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // modeLine is the bottom indicator: auto (executes), plan (proposes only) or
@@ -2992,7 +3115,7 @@ var keyHelp = [][2]string{
 	{"Enter", "send (or queue while a task runs)"},
 	{"↑ / ↓", "recall & edit previous messages; ↑ also opens a pending approval / the last queued line"},
 	{"ctrl+r", "reverse-search the prompt history (type to narrow · ctrl+r older · enter use)"},
-	{"y / n / a", "on an approval: approve · deny · allow all of that kind this session"},
+	{"y / n / a", "on an approval, after ↑ (which lights up what's asked): approve · deny · allow all of that kind this session · ↓ back, undecided (typed at the input they're just text)"},
 	{"alt+enter", "newline in the input (also ctrl+j, or end the line with \\ and press Enter)"},
 	{"Tab", "complete a /command · a /cd dir · an @file path · or accept the NEXT suggestion"},
 	{"shift+tab", "toggle plan ⇄ auto (mid-task: applies on the next task)"},
@@ -3528,7 +3651,7 @@ func (m *tuiModel) renderEvent(e uiEvent) []string {
 		risk, _ := e.fields["risk"].(string)
 		if t == "run" {
 			if c := paramStr(e.fields["params"], "command"); c != "" {
-				return m.runCallLines(a, c, e.fields["params"], risk)
+				return m.runCallLines(a, c, e.fields["params"], risk, cToolCall, cDim)
 			}
 		}
 		detail := compactJSON(e.fields["params"])
@@ -3786,12 +3909,12 @@ func (m *tuiModel) renderDiff(path, diff string) []string {
 	return append([]string{h1, h2}, body...)
 }
 
-// paramStr extracts a string field from a tool-call's params map.
+// paramStr extracts a field from a tool-call's params map as the tool reads
+// it (tool.Str): a command sent as the number 123 runs as "123", so it shows,
+// and pairs with its approval, as that (found by review).
 func paramStr(v any, key string) string {
 	if m, ok := v.(map[string]any); ok {
-		if s, ok := m[key].(string); ok {
-			return s
-		}
+		return tool.Str(m, key)
 	}
 	return ""
 }
@@ -3914,8 +4037,8 @@ const maxRunCallLines = 40
 // it: wrapped to the terminal, not clipped. Reported: a long Get-ChildItem path
 // was cut at 80 characters of JSON (backslashes doubled), and nothing could
 // show the rest, so what ran could not be checked.
-func (m *tuiModel) runCallLines(action, command string, params any, risk string) []string {
-	head := cToolCall.Render("  ⚙ run " + action)
+func (m *tuiModel) runCallLines(action, command string, params any, risk string, headStyle, bodyStyle lipgloss.Style) []string {
+	extra := ""
 	if p, ok := params.(map[string]any); ok && len(p) > 1 {
 		rest := make(map[string]any, len(p)-1)
 		for k, v := range p {
@@ -3923,8 +4046,9 @@ func (m *tuiModel) runCallLines(action, command string, params any, risk string)
 				rest[k] = v
 			}
 		}
-		head += cDim.Render(" " + compactJSON(rest))
+		extra = cDim.Render(" " + compactJSON(rest))
 	}
+	head := headStyle.Render("  ⚙ run "+action) + extra
 	if risk != "" {
 		head += cErr.Render("  ⚠ " + risk)
 	}
@@ -3946,9 +4070,432 @@ func (m *tuiModel) runCallLines(action, command string, params any, risk string)
 			out = append(out, cDim.Render(fmt.Sprintf("%s… %d more lines", indent, len(body)-i)))
 			break
 		}
-		out = append(out, cDim.Render(indent+l))
+		out = append(out, bodyStyle.Render(indent+l))
 	}
 	return out
+}
+
+// approvalPanel is the pending approval, pinned at the bottom of the screen
+// just above the Yes/No row — under the log, however far that has scrolled,
+// for as long as the approval waits. What is being ASKED lives here, whole:
+// header, risk, and the request hard-wrapped exactly as it will run, using as
+// many rows as it needs. Focused (↑), the request lights up in the frame
+// color. A request taller than the screen leaves room for is cut here with a
+// count; its full text is in the log as well (see approvalMsg). room is the
+// rows the screen has for the whole panel, rule and head included.
+func (m *tuiModel) approvalPanel(room int) []string {
+	if m.pending == nil {
+		return nil
+	}
+	head, body := m.approvalLines(*m.pending)
+	limit := max(min(m.panelRoom(), room-2), 1)
+	if len(body) > limit {
+		more := len(body) - (limit - 1)
+		note := fmt.Sprintf("    … %d more lines — the whole request is in the log above", more)
+		if !m.apLogged { // not in the log: it was cut only because the screen is full
+			note = fmt.Sprintf("    … %d more lines don't fit — a taller window, or less in the input, shows them", more)
+		}
+		body = append(body[:limit-1:limit-1], cDim.Render(note))
+	}
+	if m.state == stApprove {
+		hl := lipgloss.NewStyle().Foreground(m.accent).Bold(true)
+		for i, l := range body {
+			body[i] = hl.Render(ansi.Strip(l))
+		}
+	}
+	rule := lipgloss.NewStyle().Foreground(m.accent).Render(strings.Repeat("╌", max(m.width, 1)))
+	return append([]string{rule, head}, body...)
+}
+
+// panelRoom is how many rows the approval panel may give the request: the
+// screen less the rest of the footer (rule, head, status, input and its
+// rules, the bottom line) and a few rows of log.
+func (m *tuiModel) panelRoom() int {
+	return max(3, m.height-12)
+}
+
+// minLogRows is how much of the log the approval panel always leaves in sight.
+const minLogRows = 3
+
+// approvalTooTall reports whether the request needs more rows than the panel
+// gives it now — then its full text goes to the log as well. Measured against
+// the footer as it is (sub-agent rows, the input), the way approvalPanel cuts:
+// against the bare screen, a request that sub-agent rows had already cut was
+// held out of the log, and its tail showed nowhere (found by review).
+func (m *tuiModel) approvalTooTall(req approvalReq) bool {
+	_, body := m.approvalLines(req)
+	room := m.height - 1 - m.footerRows() - minLogRows
+	return len(body) > max(min(m.panelRoom(), room-2), 1)
+}
+
+// footerRows is how many rows View puts under the log besides the approval
+// panel: the sub-agents, the status line, thinking, /btw asides, the queue,
+// the input with its rules, and the bottom line.
+func (m *tuiModel) footerRows() int {
+	var rows []string
+	if sub := m.renderSubs(); sub != "" {
+		rows = append(rows, fitWidth(sub, m.width))
+	}
+	rows = append(rows, "status")
+	rows = append(rows, m.thinkingView()...)
+	rows = append(rows, m.steerView()...)
+	rows = append(rows, m.queuedView()...)
+	top := "rule"
+	if m.app != nil { // the session's name is in it, and may run to more rows
+		top = m.topRule(lipgloss.NewStyle())
+	}
+	rows = append(rows, top, m.input.View(), "rule", "bottom")
+	return lipgloss.Height(strings.Join(rows, "\n"))
+}
+
+// keepPendingReadable puts the pending request in the log whole once the
+// panel would cut it: the input grew, sub-agent rows came up, the window
+// shrank, or ctrl+l cleared the copy. Run after every message (Update), so
+// what y answers can always be read somewhere (found by review).
+func (m *tuiModel) keepPendingReadable() {
+	if m.pending == nil {
+		return
+	}
+	if len(m.history) < m.apLogEnd { // ctrl+l, /clear, /new: the copy is gone
+		m.apLogged = false
+	}
+	if !m.apLogged && m.approvalTooTall(*m.pending) {
+		m.logPending()
+	}
+}
+
+// logPending puts the pending request in the log whole.
+func (m *tuiModel) logPending() {
+	head, body := m.approvalLines(*m.pending)
+	m.push(head)
+	m.push(body...)
+	m.apLogged, m.apLogEnd = true, len(m.history)
+}
+
+// runDetail is what the run tool asks approval with for the call e — its
+// command, and "\n  in: <cwd>" when it runs elsewhere (internal/tool/run.go)
+// — or "" if e is not a shell call. It pairs a call with its approval.
+func runDetail(e uiEvent) string {
+	if e.kind != "tool_call" {
+		return ""
+	}
+	if t, _ := e.fields["tool"].(string); t != "run" {
+		return ""
+	}
+	c := paramStr(e.fields["params"], "command")
+	if c == "" {
+		return ""
+	}
+	if cwd := paramStr(e.fields["params"], "cwd"); cwd != "" && cwd != "." {
+		c += "\n  in: " + cwd
+	}
+	return c
+}
+
+// tracksCall reports whether e is a call drawn as a tracked block (see
+// callRef): a shell command or a web call.
+func tracksCall(e uiEvent) bool {
+	if e.kind != "tool_call" {
+		return false
+	}
+	t, _ := e.fields["tool"].(string)
+	return (t == "run" && paramStr(e.fields["params"], "command") != "") || t == "web"
+}
+
+// routeCall logs a shell or web call, or holds it, and reports whether e was
+// one. The call of the approval now waiting is held until it is answered; one
+// answered before it arrived is already in the log and is dropped; any other
+// is logged, and remembered in case its approval comes after it.
+func (m *tuiModel) routeCall(e uiEvent) bool {
+	if !tracksCall(e) {
+		return false
+	}
+	if d := runDetail(e); d != "" {
+		if m.pending != nil && m.apHold && m.apCall == nil && m.pending.detail == d {
+			m.apCall = &e
+			return true
+		}
+		if m.lateCall == d {
+			m.lateCall = ""
+			// Its row was drawn from the approval; give it the call's number,
+			// or its result has nothing to pair with.
+			for i := len(m.runCalls) - 1; i >= 0; i-- {
+				if c := m.runCalls[i]; c.e.fields["call_seq"] == nil && runDetail(c.e) == d {
+					c.e.fields["call_seq"] = e.fields["call_seq"]
+					break
+				}
+			}
+			return true
+		}
+	}
+	m.logCall(&callRef{e: e})
+	return true
+}
+
+// routeResult draws the result of the tracked call it belongs to, and reports
+// whether e was one. Calls that change nothing run side by side (two web
+// fetches in one turn), so a result is paired by its call's number (the
+// agent's call_seq), not taken to be the newest call's (found by review: the
+// first fetch's page went under the second's URL). A result whose call is no
+// longer tracked is drawn on its own. The call's "run shell" / "web fetch"
+// turns green or red; the output itself is not colored.
+func (m *tuiModel) routeResult(e uiEvent) bool {
+	if e.kind != "observation" || len(m.runCalls) == 0 {
+		return false
+	}
+	c := m.runCalls[len(m.runCalls)-1]
+	if seq := e.fields["call_seq"]; seq != nil {
+		c = nil
+		for i := len(m.runCalls) - 1; i >= 0 && c == nil; i-- {
+			if m.runCalls[i].e.fields["call_seq"] == seq {
+				c = m.runCalls[i]
+			}
+		}
+		if c == nil {
+			return false
+		}
+	}
+	tool, _ := e.fields["tool"].(string)
+	ct, _ := c.e.fields["tool"].(string)
+	if c.obs != nil || tool != ct {
+		return false
+	}
+	c.obs = &e
+	latest := c == m.runCalls[len(m.runCalls)-1]
+	m.redrawCall(c, latest)
+	if !latest && len(c.rows) > 0 {
+		// Another call came in after it: say whose output this is, or it
+		// reads as the output of the call just above.
+		m.push(cDim.Render(fitWidth("  ↳ "+strings.TrimSpace(ansi.Strip(c.rows[0])), m.width)))
+	}
+	content, _ := e.fields["content"].(string)
+	c.outStart, c.out = len(m.history), resultLines(e, content, latest)
+	m.push(c.out...)
+	return true
+}
+
+// logCall pushes c as the newest call; the one before it dims.
+func (m *tuiModel) logCall(c *callRef) {
+	if n := len(m.runCalls); n > 0 {
+		m.redrawCall(m.runCalls[n-1], false)
+	}
+	c.rows = m.callRows(c, true)
+	c.start = len(m.history)
+	m.runCalls = append(m.runCalls, c)
+	if len(m.runCalls) > 16 {
+		m.runCalls = m.runCalls[1:]
+	}
+	m.push(c.rows...)
+}
+
+// callRows draws a tracked call: "⚙ run shell" / "⚙ web fetch" in the color
+// of how it went (green ran fine, red failed or was denied, the tool color
+// while it hasn't finished), the command bright while it is the newest call
+// and dim once a newer one is in the log.
+func (m *tuiModel) callRows(c *callRef, latest bool) []string {
+	head := cToolCall
+	switch {
+	case c.denied:
+		head = cErr
+	case c.obs != nil:
+		head = cOk
+		if isErr, _ := c.obs.fields["is_error"].(bool); isErr {
+			head = cErr
+		}
+	}
+	body := cDim
+	if latest {
+		body = cBright
+	}
+	t, _ := c.e.fields["tool"].(string)
+	a, _ := c.e.fields["action"].(string)
+	risk, _ := c.e.fields["risk"].(string)
+	if t == "run" {
+		return m.runCallLines(a, paramStr(c.e.fields["params"], "command"), c.e.fields["params"], risk, head, body)
+	}
+	line := head.Render("  ⚙ "+t+" "+a) + body.Render(" "+compactJSON(c.e.fields["params"]))
+	if risk != "" {
+		line += cErr.Render("  ⚠ " + risk)
+	}
+	return []string{line}
+}
+
+// resultLines draws a tracked call's output, uncolored: normal text while its
+// call is the newest, dim after; the marker says how it went. A shell result
+// starts with its "exit N" line (internal/tool/run.go), which is not output:
+// it is green for 0 and red otherwise.
+func resultLines(e uiEvent, content string, latest bool) []string {
+	style := cDim
+	if latest {
+		style = cBright
+	}
+	isErr, _ := e.fields["is_error"].(bool)
+	marker := "→"
+	if isErr {
+		marker = "✖"
+	}
+	out := outputLines(content, marker, style)
+	first, _, _ := strings.Cut(content, "\n")
+	if tool, _ := e.fields["tool"].(string); tool == "run" && exitLine.MatchString(first) {
+		status := cOk
+		if first != "exit 0" {
+			status = cErr
+		}
+		out[0] = cDim.Render("  "+marker+" ") + status.Render(first)
+	}
+	return out
+}
+
+var exitLine = regexp.MustCompile(`^exit -?\d+$`)
+
+// redrawCall draws c again in place, as the newest call or not, with its
+// output if it has any. Rows changed since (a /clear wiped them) are left
+// alone.
+func (m *tuiModel) redrawCall(c *callRef, latest bool) {
+	changed := m.replaceRows(c.start, c.rows, m.callRows(c, latest))
+	if changed != nil {
+		c.rows = changed
+	}
+	if c.obs != nil && c.out != nil {
+		content, _ := c.obs.fields["content"].(string)
+		if out := m.replaceRows(c.outStart, c.out, resultLines(*c.obs, content, latest)); out != nil {
+			c.out = out
+		}
+	}
+}
+
+// replaceRows swaps the log rows old, found at start, for rows, and returns
+// rows — or nil if old is no longer there. Tracked rows after it move along
+// if the count changed.
+func (m *tuiModel) replaceRows(start int, old, rows []string) []string {
+	end := start + len(old)
+	if start < 0 || end > len(m.history) || !slices.Equal(m.history[start:end], old) {
+		return nil
+	}
+	if slices.Equal(old, rows) {
+		return rows
+	}
+	atBottom := !m.ready || m.vp.AtBottom()
+	m.history = slices.Concat(m.history[:start], rows, m.history[end:])
+	if d := len(rows) - len(old); d != 0 {
+		for _, c := range m.runCalls {
+			if c.start > start {
+				c.start += d
+			}
+			if c.out != nil && c.outStart > start {
+				c.outStart += d
+			}
+		}
+	}
+	m.rewrapLog()
+	if m.ready {
+		m.vp.SetContent(m.renderContent())
+		if atBottom {
+			m.vp.GotoBottom()
+		}
+	}
+	return rows
+}
+
+// takeBackRunCall takes the shell call an approval is about out of the log,
+// to hold until the answer, if it is there and its rows are untouched (a
+// /clear since would have wiped them).
+func (m *tuiModel) takeBackRunCall(detail string) {
+	for i := len(m.runCalls) - 1; i >= 0; i-- {
+		c := m.runCalls[i]
+		if c.obs != nil || runDetail(c.e) != detail {
+			continue
+		}
+		if m.replaceRows(c.start, c.rows, []string{}) == nil {
+			continue // not in the log as drawn any more
+		}
+		m.runCalls = append(m.runCalls[:i], m.runCalls[i+1:]...)
+		if n := len(m.runCalls); n > 0 && i == n {
+			m.redrawCall(m.runCalls[n-1], true) // the one before is the newest again
+		}
+		e := c.e
+		m.apCall = &e
+		return
+	}
+}
+
+// logAnswer logs the answer to req. A held shell call goes into the log now:
+// red if denied; if allowed, in the tool color until its result turns it
+// green or red. If its call event has not arrived yet, it is made from the
+// approval itself, and the event is dropped when it comes. Anything else gets
+// a "→ allowed/denied" line. note, if any, is said under it ("won't ask about
+// … again this session").
+func (m *tuiModel) logAnswer(req approvalReq, ok bool, note string) {
+	switch {
+	case m.apHold:
+		call := m.apCall
+		if call == nil {
+			params := map[string]any{"command": req.detail}
+			if i := strings.LastIndex(req.detail, "\n  in: "); i >= 0 {
+				params = map[string]any{"command": req.detail[:i], "cwd": req.detail[i+len("\n  in: "):]}
+			}
+			call = &uiEvent{kind: "tool_call", fields: map[string]any{"tool": "run", "action": "shell", "params": params, "risk": req.risk}}
+			m.lateCall = req.detail
+		}
+		m.logCall(&callRef{e: *call, denied: !ok})
+		if note != "" {
+			m.push(cDim.Render("    " + note))
+		}
+	default:
+		verdict := cErr.Render("denied")
+		if ok {
+			verdict = cOk.Render("allowed")
+		}
+		line := cDim.Render("  → ") + verdict
+		if note != "" {
+			line += cDim.Render(" · " + note)
+		}
+		m.push(line)
+	}
+	m.apHold, m.apCall = false, nil
+}
+
+// focusApproval moves the keys to the pending prompt (↑): the input greys
+// out and the request in the panel lights up. No is selected: ↑ is also the
+// key for the previous message, and an approval that landed just before it
+// would otherwise be one Enter from yes, unseen (found by review).
+func (m *tuiModel) focusApproval() {
+	m.preApprove = m.state
+	m.state = stApprove
+	m.approveChoice = false
+}
+
+// unfocusApproval goes back to typing without answering (↓ or esc).
+func (m *tuiModel) unfocusApproval() {
+	m.state = m.preApprove
+}
+
+// approvalLines renders an approval request: a header (kind and risk), and
+// the request hard-wrapped to the terminal exactly as it will run — word
+// wrap would drop the space at each break. Every line goes through
+// showControls, so the request cannot redraw itself into something else.
+func (m *tuiModel) approvalLines(req approvalReq) (head string, body []string) {
+	risk := ""
+	if req.risk != "" {
+		risk = cErr.Render("   ⚠ " + req.risk)
+	}
+	kind := req.kind
+	if kind == "run" {
+		kind = "run shell"
+	}
+	head = cToolCall.Render("  ⚠ approve "+kind) + risk
+	width := m.width
+	if width <= 0 {
+		width = 80
+	}
+	const indent = "    "
+	limit := max(width-len(indent), 1) // no wider than the screen: a clipped row loses part of the request
+	for _, l := range strings.Split(strings.TrimRight(req.detail, "\n"), "\n") {
+		for _, w := range strings.Split(ansi.Hardwrap(showControls(tabToSpaces(l)), limit, true), "\n") {
+			body = append(body, indent+w)
+		}
+	}
+	return head, body
 }
 
 // showControls spells out the characters a terminal would act on or hide

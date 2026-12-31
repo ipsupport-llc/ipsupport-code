@@ -27,7 +27,9 @@ func TestResolveJailEscapeErrorExplainsItsAHardBoundary(t *testing.T) {
 	c.File = config.FilePolicy{Default: "allow", Jail: "."}
 	e := eng(t, c)
 
-	_, err := e.Resolve("/etc/passwd")
+	// Next to the workspace, not /etc/passwd: on Windows a path without a
+	// drive is not absolute, and lands inside the workspace.
+	_, err := e.Resolve(filepath.Join(filepath.Dir(ws), "passwd"))
 	if err == nil {
 		t.Fatal("want an error resolving a path outside the jail, got nil")
 	}
@@ -207,6 +209,8 @@ func TestRunNewlineDoesNotSpanChains(t *testing.T) {
 }
 
 func TestRunArgvFloorResistsEvasion(t *testing.T) {
+	defer func(w bool) { windowsShell = w }(windowsShell)
+	windowsShell = false // sh grammar: off Windows, or Git Bash
 	c := config.Default()
 	// even with a permissive allow + default allow, the hard floor denies these
 	c.Run = config.RunPolicy{Default: "allow", Allow: []string{"rm*", "dd*"}}
@@ -255,6 +259,8 @@ func TestRunArgvFloorSeesThroughWrappers(t *testing.T) {
 // command substitution, or code handed to another shell all run the delete.
 // With run.default=allow nothing else stands in front of them.
 func TestRunArgvFloorReadsShellGrammar(t *testing.T) {
+	defer func(w bool) { windowsShell = w }(windowsShell)
+	windowsShell = false // sh grammar: off Windows, or Git Bash
 	c := config.Default()
 	c.Run = config.RunPolicy{Default: "allow"}
 	e := eng(t, c)
@@ -488,6 +494,8 @@ func TestJailDisabled(t *testing.T) {
 // reached `sh -c` as a recursive delete with no prompt. The glob floor
 // ("rm -rf*") is literal, so a reordered flag is all it took.
 func TestFloorSeesThroughShellSyntax(t *testing.T) {
+	defer func(w bool) { windowsShell = w }(windowsShell)
+	windowsShell = false  // sh grammar: off Windows, or Git Bash
 	c := config.Default() // the real floor: deny globs + the argv check
 	c.Run.Default = "allow"
 	e := eng(t, c)
@@ -654,12 +662,20 @@ func TestWindowsFloor(t *testing.T) {
 		"echo x; Remove-Item y -Recurse",
 		"rm.exe -fr build",
 		"rm -Rf build",
+		"r`m -r x", "Remove-`Item x -Recurse", `r""m -r x`, `r''m -r x`, // PowerShell drops ` and quotes
+		"d^el /s x", "r^d /s x", // cmd drops ^
+		"rm.exe --recursive x", "rm.exe --r x", "rm --rec x", // Git's rm takes GNU prefixes
+		"rm.exe --recursive=true x", "rm.exe -vfr x", "rm.exe -dvfR x", // …=value, and longer clusters
+		`"C:\Program Files\Git\usr\bin\rm.exe" -rf x`, `& "C:\Program Files\Git\usr\bin\rm.exe" -rf x`, // a quoted path with a space
+		`"C:\Program Files\Git\usr\bin\rm.exe" ' -rf x`, "Remove-Item `\" -Recurse x", // a quote the shell doesn't honor
 	} {
 		if got := e.Run(cmd); got != Deny {
 			t.Errorf("Run(%q) = %v, want Deny", cmd, got)
 		}
 	}
-	for _, cmd := range []string{"Remove-Item x -Force", "rm -Force x", "del x", "rd emptydir", "Get-ChildItem -Recurse"} {
+	for _, cmd := range []string{"Remove-Item x -Force", "rm -Force x", "del x", "rd emptydir", "Get-ChildItem -Recurse",
+		"Remove-Item x -Verbose -ErrorAction Stop", "rm -fo x", `Remove-Item 'C:\Program Files\x\old.log'`,
+		"Remove-Item -LiteralPath x", "rm x -Confirm:$false", "del -Filter *.tmp", "Remove-Item x -UseTransaction", "ri x -cr $c"} {
 		if got := e.Run(cmd); got == Deny {
 			t.Errorf("Run(%q) = Deny; only a recursive delete is the floor", cmd)
 		}

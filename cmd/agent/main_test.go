@@ -1906,9 +1906,14 @@ func TestDeferredModeSwitchWhileRunning(t *testing.T) {
 type countingApprover struct {
 	calls int
 	reply bool
+	last  string // the detail of the last prompt
 }
 
-func (c *countingApprover) Approve(_ context.Context, _, _ string) bool { c.calls++; return c.reply }
+func (c *countingApprover) Approve(_ context.Context, _, detail string) bool {
+	c.calls++
+	c.last = detail
+	return c.reply
+}
 
 // An "allow this kind for the session" grant short-circuits the real prompt for the
 // whole category, leaves other categories asking, and clears on reset.
@@ -3128,6 +3133,7 @@ func TestExternalResult(t *testing.T) {
 // instead of refused (see TestConfigEditsStageWhileATaskRunsAndApplyWhenItEnds);
 // what this pins is that staging really is inert until the task is over.
 func TestConfigChangesNothingWhileBusy(t *testing.T) {
+	setHome(t, t.TempDir()) // a row that did apply would save to the real config
 	m := &tuiModel{state: stConfig, width: 80, input: textarea.New(),
 		app: &app{cfg: config.Default(), workspace: t.TempDir()}}
 	m.cancel = func() {} // a live task
@@ -3138,7 +3144,8 @@ func TestConfigChangesNothingWhileBusy(t *testing.T) {
 	}
 	if m.app.cfg.Provider != before.Provider || m.app.cfg.File.Default != before.File.Default ||
 		m.app.cfg.GoalMaxReturns != before.GoalMaxReturns || m.app.cfg.GoalNudge != before.GoalNudge ||
-		m.app.cfg.Memory != before.Memory || m.app.cfg.Offline != before.Offline {
+		m.app.cfg.Memory != before.Memory || m.app.cfg.Offline != before.Offline ||
+		m.app.cfg.ApprovalWaitSeconds != before.ApprovalWaitSeconds {
 		t.Error("a setting changed while a task was running — staged edits must stay inert until it ends")
 	}
 	if m.state != stConfig {
@@ -3633,7 +3640,7 @@ func TestAgentsPanelExternalRows(t *testing.T) {
 
 	// the "+ add CLI tool" row (after the profile and "+ add new") → in-panel picker
 	binDir := t.TempDir() // a fake `codex` on PATH so the picker sees ✓ installed
-	os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	testScript(t, binDir, "codex", "exit 0", "exit /b 0")
 	t.Setenv("PATH", binDir)
 	setHome(t, t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // add-tool persists via SaveAgents
@@ -3785,8 +3792,9 @@ func TestApprovalRestoresPriorState(t *testing.T) {
 	// stRunning once answered.
 	m2 := &tuiModel{app: &app{}, bridge: newBridge(), state: stRunning, input: textarea.New()}
 	m2.Update(approvalMsg(approvalReq{kind: "run", detail: "rm -rf tmp", reply: make(chan bool, 1)}))
+	m2.handleKey(tea.KeyMsg{Type: tea.KeyUp})
 	if m2.state != stApprove {
-		t.Fatalf("an approval raised while running should auto-enter stApprove, got %v", m2.state)
+		t.Fatalf("↑ on an approval raised while running should enter stApprove, got %v", m2.state)
 	}
 	m2.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	if m2.state != stRunning {
@@ -3812,8 +3820,9 @@ func TestEscFromApprovalRestoresPriorState(t *testing.T) {
 
 	m2 := &tuiModel{app: &app{}, bridge: newBridge(), state: stRunning, input: textarea.New()}
 	m2.Update(approvalMsg(approvalReq{kind: "run", detail: "rm -rf tmp", reply: make(chan bool, 1)}))
+	m2.handleKey(tea.KeyMsg{Type: tea.KeyUp})
 	if m2.state != stApprove {
-		t.Fatalf("an approval raised while running should auto-enter stApprove, got %v", m2.state)
+		t.Fatalf("↑ on an approval raised while running should enter stApprove, got %v", m2.state)
 	}
 	m2.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
 	if m2.state != stRunning {
@@ -3845,6 +3854,7 @@ func TestApprovalCloseFinalizesDeferredTaskDone(t *testing.T) {
 		m.cancel = func() {} // the foreground task is running
 		m.epoch = 1
 		m.Update(approvalMsg(approvalReq{kind: "run", detail: "go test ./...", reply: make(chan bool, 1)}))
+		m.handleKey(tea.KeyMsg{Type: tea.KeyUp}) // focus the prompt
 		if m.state != stApprove || m.preApprove != stRunning {
 			t.Fatalf("approval over a running task: state=%v preApprove=%v, want stApprove/stRunning", m.state, m.preApprove)
 		}
@@ -3963,11 +3973,8 @@ func TestExternalAgentReportsTheFilesItCreated(t *testing.T) {
 
 	// An agent that commits what it made: nothing is untracked and the working
 	// tree matches the index, yet the work has to show.
-	script := filepath.Join(t.TempDir(), "commit.sh")
-	body := "#!/bin/sh\necho hi > committed.txt && git add committed.txt && git -c user.name=t -c user.email=t@t commit -q -m add\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	commit := "git add committed.txt && git -c user.name=t -c user.email=t@t commit -q -m add"
+	script := testScript(t, t.TempDir(), "commit", "echo hi > committed.txt && "+commit, "echo hi> committed.txt && "+commit)
 	a.cfg.Agents["ci"] = config.AgentProfile{Kind: "external", Command: script}
 	out, err = a.spawnAgent(context.Background(), "ci", "commit it", "")
 	if err != nil {
@@ -5040,10 +5047,8 @@ func TestExternalAgentOutsideGitSaysChangesAreNotListed(t *testing.T) {
 
 	// Decided before the run: an agent that makes the dir a repository and
 	// commits there still gets the note.
-	initer := filepath.Join(t.TempDir(), "init.sh")
-	if err := os.WriteFile(initer, []byte("#!/bin/sh\ngit init -q && echo x > f && git add f && git -c user.name=t -c user.email=t@t commit -qm x\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	commit := "git add f && git -c user.name=t -c user.email=t@t commit -qm x"
+	initer := testScript(t, t.TempDir(), "init", "git init -q && echo x > f && "+commit, "git init -q && echo x> f && "+commit)
 	fresh := t.TempDir()
 	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(fresh))
 	a.cfg.Agents["init"] = config.AgentProfile{Kind: "external", Command: initer}
@@ -5815,6 +5820,9 @@ func TestRewindPreview(t *testing.T) {
 func TestSnapFileTreatsUnreadableAsExistingNotCreated(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root ignores file permissions")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod can't make a file unreadable on Windows")
 	}
 	ws := t.TempDir()
 	cfg := config.Default()
@@ -6592,15 +6600,30 @@ func TestRenderMarkdownConvertsLatex(t *testing.T) {
 	}
 }
 
-// An approval's FULL detail (incl. a long sub-agent/external task) must land in
-// the log unabridged — the status line clips, the log must not.
+// An approval's FULL detail (incl. a long sub-agent/external task) is never
+// out of reach: the pinned panel shows it whole when it fits, and when it is
+// taller than the panel allows, it goes to the log unabridged as well.
 func TestApprovalDetailFullyVisible(t *testing.T) {
-	m := &tuiModel{bridge: newBridge(), input: textarea.New(), state: stRunning, width: 80}
-	long := strings.Repeat("review everything carefully ", 10) // ~280 chars
+	long := strings.TrimSpace(strings.Repeat("review everything carefully ", 10)) // ~280 chars
 	req := approvalReq{kind: "external agent", detail: "codex · /some/dir\n  task: " + long, reply: make(chan bool, 1)}
+	rejoin := func(rows []string) string {
+		var b strings.Builder
+		for _, r := range rows {
+			b.WriteString(strings.TrimPrefix(stripAnsi(r), "    "))
+		}
+		return b.String()
+	}
+
+	tall := &tuiModel{bridge: newBridge(), input: textarea.New(), state: stRunning, width: 80, height: 60}
+	tall.Update(approvalMsg(req))
+	if !strings.Contains(rejoin(tall.approvalPanel(1<<10)), long) {
+		t.Error("the panel must show the whole task when it fits")
+	}
+
+	m := &tuiModel{bridge: newBridge(), input: textarea.New(), state: stRunning, width: 80, height: 12}
 	m.Update(approvalMsg(req))
-	if !strings.Contains(strings.Join(m.history, "\n"), long) {
-		t.Error("the full task must be pushed to the log, not truncated")
+	if !strings.Contains(rejoin(m.history), long) {
+		t.Error("a task taller than the panel must be pushed to the log, not truncated")
 	}
 	// the one-line status stays single-line and clipped
 	m.state = stApprove
@@ -6624,10 +6647,11 @@ func TestApprovalSerializedNoPrefetch(t *testing.T) {
 	if m.pending == nil {
 		t.Fatal("approval not recorded")
 	}
-	if m.state != stApprove {
-		t.Error("an approval arriving over the plain running view should go modal immediately")
+	if m.state != stRunning {
+		t.Error("an approval arriving over the plain running view must not take focus")
 	}
 
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
 	_, cmd = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	if !<-req.reply {
 		t.Error("approval not granted on 'y'")
@@ -6640,41 +6664,63 @@ func TestApprovalSerializedNoPrefetch(t *testing.T) {
 	}
 }
 
-// A pending approval goes modal by default: it doesn't capture y/n/a/enter/esc,
-// but every OTHER key is ignored outright rather than leaking into the chat
-// input half-typed. esc is the deliberate escape hatch back to typing — the
-// approval stays pending either way.
-func TestApprovalGoesModalAndIgnoresOtherKeys(t *testing.T) {
+// A pending approval does NOT take the keyboard. Reported: with the prompt
+// focused on arrival, typing was one stray letter away from answering it.
+// The input stays live — y/n/a typed there are text — until ↑ moves focus to
+// the prompt; there y/n/a/enter answer, other keys are ignored, and esc goes
+// back to typing with the text kept and the approval still pending.
+func TestApprovalAnswersOnlyAfterUp(t *testing.T) {
 	m := &tuiModel{bridge: newBridge(), input: textarea.New(), state: stRunning}
 	m.input.Focus()
 	req := approvalReq{kind: "write", detail: "a.txt", reply: make(chan bool, 1)}
 	m.Update(approvalMsg(req))
-	if m.state != stApprove {
-		t.Fatalf("state = %v, want stApprove immediately", m.state)
-	}
-
-	// 'h' 'i' must be ignored — not answer the approval, not land in the input.
-	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
-	if m.input.Value() != "" {
-		t.Errorf("input = %q, want empty — a pending approval shouldn't leak other keys into the chat", m.input.Value())
-	}
-	if m.pending == nil {
-		t.Error("approval should still be pending, unanswered")
-	}
-
-	// esc drops back to typing WITHOUT resolving the approval.
-	m.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
 	if m.state != stRunning {
-		t.Errorf("state after esc = %v, want stRunning", m.state)
+		t.Fatalf("state = %v, want stRunning — an arriving approval must not take focus", m.state)
 	}
-	if m.pending == nil {
-		t.Error("esc must not resolve the pending approval, only stop showing the modal")
+	for _, r := range "yna" {
+		m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	if m.input.Value() != "yna" {
+		t.Errorf("input = %q, want \"yna\" — letters typed at the input are text", m.input.Value())
+	}
+	if m.pending == nil || len(req.reply) != 0 {
+		t.Fatal("a letter typed at the input answered the approval")
+	}
+
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	if m.state != stApprove {
+		t.Fatalf("state after ↑ = %v, want stApprove", m.state)
 	}
 	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
-	if m.input.Value() != "hi" {
-		t.Errorf("after esc, input = %q, want 'hi' — typing past the approval is the whole point of esc", m.input.Value())
+	if m.input.Value() != "yna" || m.pending == nil {
+		t.Errorf("focused prompt: 'h' changed input to %q or answered", m.input.Value())
+	}
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.state != stRunning || m.pending == nil {
+		t.Errorf("esc: state = %v, pending = %v; want back to typing, still pending", m.state, m.pending != nil)
+	}
+
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	if ok := <-req.reply; !ok || m.pending != nil {
+		t.Errorf("↑ then y: reply = %v, pending = %v; want approved", ok, m.pending != nil)
+	}
+	if m.input.Value() != "yna" {
+		t.Errorf("answering lost the typed text: %q", m.input.Value())
+	}
+}
+
+// ↑ is also the key for the previous message: an approval that lands just
+// before it must not be one Enter from yes. Focused, the prompt starts on No.
+func TestApprovalFocusStartsOnNo(t *testing.T) {
+	m := &tuiModel{bridge: newBridge(), input: textarea.New(), state: stRunning}
+	m.input.Focus()
+	req := approvalReq{kind: "run", detail: "rm -fr build", reply: make(chan bool, 1)}
+	m.Update(approvalMsg(req))
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if ok := <-req.reply; ok {
+		t.Error("↑ then Enter approved the command; want No")
 	}
 }
 
@@ -9696,14 +9742,14 @@ func TestTheScoreReachesTheApprovalPromptAndTheCallLine(t *testing.T) {
 		width: 100, height: 24, ready: true, input: in, inputLines: 1, spin: spinner.New()}
 	m.vp = viewport.New(100, 10)
 
-	// The prompt, while answering.
+	// The approval panel (pinned above the Yes/No row), while it waits.
 	m.pending = &approvalReq{kind: "run", detail: "cat ~/.ssh/id_rsa", risk: "possible credential access (0.98)"}
-	if got := m.approvePrompt(); !strings.Contains(got, "possible credential access (0.98)") {
-		t.Errorf("the approval prompt hides the score:\n%s", got)
+	if got := strings.Join(m.approvalPanel(1<<10), "\n"); !strings.Contains(got, "possible credential access (0.98)") {
+		t.Errorf("the approval panel hides the score:\n%s", got)
 	}
 	// …and a call the scorer said nothing about stays clean.
 	m.pending = &approvalReq{kind: "run", detail: "go test ./..."}
-	if got := m.approvePrompt(); strings.Count(got, "⚠") > 1 { // the ⚠ APPROVE header only
+	if got := strings.Join(m.approvalPanel(1<<10), "\n"); strings.Count(got, "⚠") > 1 { // the ⚠ approve header only
 		t.Errorf("an unremarkable call got a score anyway:\n%s", got)
 	}
 
@@ -11532,7 +11578,7 @@ func TestLeafRunOverTheClient(t *testing.T) {
 	var results []string
 	for _, m := range req.Messages {
 		if m.Role == "tool" {
-			results = append(results, m.Content)
+			results = append(results, strings.ReplaceAll(m.Content, "\r\n", "\n")) // Windows ends lines with CRLF
 		}
 	}
 	if len(results) != 3 || !strings.Contains(results[1], "two") || strings.Contains(results[1], "three") || !strings.Contains(results[2], "one\ntwo\nthree") {
@@ -11541,4 +11587,18 @@ func TestLeafRunOverTheClient(t *testing.T) {
 	if !strings.Contains(bodies[0], `"name":"Read"`) || strings.Contains(bodies[0], `"name":"file"`) {
 		t.Error("the request did not carry the Leaf catalog")
 	}
+}
+
+// testScript writes an executable script and returns its path: sh off
+// Windows, a batch file on Windows, where a #! line means nothing.
+func testScript(t *testing.T, dir, name, sh, bat string) string {
+	t.Helper()
+	p, body := filepath.Join(dir, name), "#!/bin/sh\n"+sh+"\n"
+	if runtime.GOOS == "windows" {
+		p, body = p+".bat", "@echo off\r\n"+bat+"\r\n"
+	}
+	if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

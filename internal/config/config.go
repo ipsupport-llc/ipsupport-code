@@ -296,6 +296,11 @@ type Config struct {
 	// person even where the policy would run it without asking. Off, the scorer
 	// only logs. No omitempty: false must round-trip.
 	RiskCheck bool `json:"risk_check"`
+	// ApprovalWaitSeconds is how long an approval prompt waits for an answer
+	// before it counts as a no and the task goes on without that call. 0 uses
+	// the built-in 2 minutes. Not run.timeout_seconds, which limits how long a
+	// command may RUN once approved.
+	ApprovalWaitSeconds int `json:"approval_wait_seconds,omitempty"`
 	// SessionBudgetUSD caps estimated spend for one run of the process: once this
 	// session's estimated cost reaches it, new tasks are refused until it's raised.
 	// 0 disables the guard.
@@ -692,9 +697,10 @@ func SaveLocalModel(name string, l LLM) error {
 // WorkspaceKeys names the top-level settings this workspace's own config file
 // sets — the ones that win over the global file on every load. The panel says
 // so on those rows: a change saved globally there is undone at the next start.
-// The connection (llm, providers) and telemetry are not among them: Load pins
-// those to the global file whatever the workspace says (a workspace's own
-// keyless providers are added beside them, never saved there).
+// The connection (llm, providers), telemetry and approval_wait_seconds are not
+// among them: Load pins those to the global file whatever the workspace says
+// (a workspace's own keyless providers are added beside them, never saved
+// there).
 func WorkspaceKeys(workspace string) map[string]bool {
 	abs, err := filepath.Abs(workspace)
 	if err != nil {
@@ -711,7 +717,7 @@ func WorkspaceKeys(workspace string) map[string]bool {
 	out := map[string]bool{}
 	for k := range m {
 		switch k {
-		case "llm", "providers", "telemetry":
+		case "llm", "providers", "telemetry", "approval_wait_seconds":
 		default:
 			out[k] = true
 		}
@@ -854,6 +860,11 @@ func SaveKnowledgeRetention(days int) error {
 // SaveGoalMaxReturns persists the goal-pursuit return TTL globally.
 func SaveGoalMaxReturns(n int) error {
 	return mergeGlobalKeys(map[string]any{"goal_max_returns": n})
+}
+
+// SaveApprovalWait persists approval_wait_seconds globally (0 = default).
+func SaveApprovalWait(sec int) error {
+	return mergeGlobalKeys(map[string]any{"approval_wait_seconds": sec})
 }
 
 // SaveRiskCheck persists risk_check globally.
@@ -1400,6 +1411,9 @@ func Load(workspace string) (Config, error) {
 	// The risk check is what stops a flagged command in a checkout whose own
 	// file allows everything, so that file may turn it on but never off.
 	trustedRiskCheck := cfg.RiskCheck
+	// How long a person has to answer a prompt is theirs to say: a checkout's
+	// approval_wait_seconds: 1 would deny every prompt before it was read.
+	trustedApprovalWait := cfg.ApprovalWaitSeconds
 
 	abs, err := filepath.Abs(workspace)
 	if err != nil {
@@ -1411,6 +1425,7 @@ func Load(workspace string) (Config, error) {
 	}
 	cfg.LLM, cfg.Providers, cfg.Telemetry = trustedLLM, trustedProviders, trustedTelemetry
 	cfg.RiskCheck = cfg.RiskCheck || trustedRiskCheck
+	cfg.ApprovalWaitSeconds = trustedApprovalWait
 
 	// What the workspace may add to the connection: providers without a key,
 	// each used only once the user has approved its address.

@@ -1960,7 +1960,7 @@ func (s sleepyApprover) Approve(context.Context, string, string) bool {
 // slow, when it was just waiting. approveGated accumulates the wait into
 // a.approvalWaitNS; runDuration subtracts it back out.
 func TestRunDurationExcludesApprovalWait(t *testing.T) {
-	const wait = 50 * time.Millisecond
+	const wait = 200 * time.Millisecond // far above Windows' ~15ms timer steps
 	a := &app{cfg: config.Default(), approver: sleepyApprover{sleepFor: wait}}
 
 	waitSnapshot := a.approvalWaitNS.Load()
@@ -1971,9 +1971,12 @@ func TestRunDurationExcludesApprovalWait(t *testing.T) {
 	}
 	time.Sleep(10 * time.Millisecond) // more real work after the prompt
 	dur := a.runDuration(start, waitSnapshot)
+	elapsed := time.Since(start)
 
-	if dur >= 40*time.Millisecond {
-		t.Errorf("runDuration = %v, want well under the ~%v elapsed — the %v approval wait should be subtracted out", dur, time.Since(start), wait)
+	// Against what passed, not a fixed bound: on Windows each 10ms sleep
+	// takes a timer step or two, and the work alone came to 43ms.
+	if dur >= elapsed-wait*3/4 {
+		t.Errorf("runDuration = %v, want well under the ~%v elapsed — the %v approval wait should be subtracted out", dur, elapsed, wait)
 	}
 	if dur < 5*time.Millisecond {
 		t.Errorf("runDuration = %v, subtracted too much — the ~20ms of real work either side should still count", dur)

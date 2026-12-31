@@ -191,6 +191,7 @@ type callRef struct {
 	outStart int
 	out      []string
 	denied   bool
+	verdict  string // a call not allowed: its status line, in place of its result
 }
 
 const defaultPlaceholder = "type a task, or /help"
@@ -1649,7 +1650,7 @@ func (m *tuiModel) cancelRun() (tea.Model, tea.Cmd) {
 		if m.pending.dismiss != nil {
 			close(m.pending.dismiss)
 		}
-		m.logAnswer(*m.pending, false, "cancelled with the task")
+		m.logAnswer(*m.pending, false, "denied · cancelled with the task")
 		m.pending = nil
 		return m, m.waitApproval()
 	}
@@ -1712,7 +1713,7 @@ func (m *tuiModel) expireApproval() (tea.Model, tea.Cmd) {
 	if m.pending.expire != nil {
 		close(m.pending.expire)
 	}
-	m.logAnswer(*m.pending, false, "no answer in "+approvalWait()+" — the task goes on without it")
+	m.logAnswer(*m.pending, false, "auto-denied · no answer in "+approvalWait())
 	m.pending = nil
 	// A task that finished behind the prompt is finalized now — also when esc
 	// had dropped back to typing, or nothing ever would — but one that finished
@@ -4262,14 +4263,16 @@ func (m *tuiModel) routeResult(e uiEvent) bool {
 	}
 	c.obs = &e
 	latest := c == m.runCalls[len(m.runCalls)-1]
+	if c.denied && c.out != nil {
+		return true // its status line is already there; the "was not run: <command>" would repeat it
+	}
 	m.redrawCall(c, latest)
 	if !latest && len(c.rows) > 0 {
 		// Another call came in after it: say whose output this is, or it
 		// reads as the output of the call just above.
 		m.push(cDim.Render(fitWidth("  ↳ "+strings.TrimSpace(ansi.Strip(c.rows[0])), m.width)))
 	}
-	content, _ := e.fields["content"].(string)
-	c.outStart, c.out = len(m.history), resultLines(e, content, latest)
+	c.outStart, c.out = len(m.history), m.resultRows(c, latest)
 	m.push(c.out...)
 	return true
 }
@@ -4356,9 +4359,8 @@ func (m *tuiModel) redrawCall(c *callRef, latest bool) {
 	if changed != nil {
 		c.rows = changed
 	}
-	if c.obs != nil && c.out != nil {
-		content, _ := c.obs.fields["content"].(string)
-		if out := m.replaceRows(c.outStart, c.out, resultLines(*c.obs, content, latest)); out != nil {
+	if c.out != nil {
+		if out := m.replaceRows(c.outStart, c.out, m.resultRows(c, latest)); out != nil {
 			c.out = out
 		}
 	}
@@ -4420,12 +4422,17 @@ func (m *tuiModel) takeBackRunCall(detail string) {
 }
 
 // logAnswer logs the answer to req. A held shell call goes into the log now:
-// red if denied; if allowed, in the tool color until its result turns it
-// green or red. If its call event has not arrived yet, it is made from the
+// if allowed, in the tool color until its result turns it green or red, with
+// note, if any, under it ("won't ask about … again this session"); if not, in
+// red with one status line in place of its result, like an exit code: note,
+// or "denied". If its call event has not arrived yet, it is made from the
 // approval itself, and the event is dropped when it comes. Anything else gets
-// a "→ allowed/denied" line. note, if any, is said under it ("won't ask about
-// … again this session").
+// a "→ allowed/denied" line.
 func (m *tuiModel) logAnswer(req approvalReq, ok bool, note string) {
+	verdict := note
+	if verdict == "" {
+		verdict = "denied"
+	}
 	switch {
 	case m.apHold:
 		call := m.apCall
@@ -4437,22 +4444,44 @@ func (m *tuiModel) logAnswer(req approvalReq, ok bool, note string) {
 			call = &uiEvent{kind: "tool_call", fields: map[string]any{"tool": "run", "action": "shell", "params": params, "risk": req.risk}}
 			m.lateCall = req.detail
 		}
-		m.logCall(&callRef{e: *call, denied: !ok})
-		if note != "" {
+		c := &callRef{e: *call, denied: !ok}
+		m.logCall(c)
+		switch {
+		case !ok:
+			// The tool's own "was not run: …" result repeats the command; this
+			// line stands in for it, and the result is absorbed when it comes
+			// (routeResult). Reported: a timed-out prompt showed the command
+			// a second time, in full.
+			c.verdict = verdict
+			c.outStart, c.out = len(m.history), m.resultRows(c, true)
+			m.push(c.out...)
+		case note != "":
 			m.push(cDim.Render("    " + note))
 		}
-	default:
-		verdict := cErr.Render("denied")
-		if ok {
-			verdict = cOk.Render("allowed")
-		}
-		line := cDim.Render("  → ") + verdict
+	case ok:
+		line := cDim.Render("  → ") + cOk.Render("allowed")
 		if note != "" {
 			line += cDim.Render(" · " + note)
 		}
 		m.push(line)
+	default:
+		m.push(cDim.Render("  → ") + cErr.Render(verdict))
 	}
 	m.apHold, m.apCall = false, nil
+}
+
+// resultRows draws c's result: for a call that was not allowed, its one
+// status line ("✖ auto-denied · no answer in 5m"), red like a failed exit
+// code; else its output (resultLines).
+func (m *tuiModel) resultRows(c *callRef, latest bool) []string {
+	if c.denied && c.verdict != "" {
+		return []string{cDim.Render("  ✖ ") + cErr.Render(c.verdict)}
+	}
+	if c.obs == nil {
+		return nil
+	}
+	content, _ := c.obs.fields["content"].(string)
+	return resultLines(*c.obs, content, latest)
 }
 
 // focusApproval moves the keys to the pending prompt (↑): the input greys

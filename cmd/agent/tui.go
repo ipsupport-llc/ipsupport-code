@@ -144,6 +144,9 @@ type tuiModel struct {
 	apHold   bool
 	apCall   *uiEvent
 	lateCall string
+	// apLogged is whether the pending request went to the log whole, so the
+	// panel may say so when it cuts it.
+	apLogged bool
 
 	// sub-agent profile manager (stAgents): a list + a provider→model→name builder
 	agPhase     agentPhase
@@ -751,6 +754,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.push(head)
 			m.push(body...)
 		}
+		m.apLogged = tall
 		//
 		// The prompt does NOT take the keyboard: the input stays live, and a
 		// y/n/a typed there is text. ↑ moves focus to the prompt (the input
@@ -4087,7 +4091,7 @@ func (m *tuiModel) approvalPanel(room int) []string {
 	if len(body) > limit {
 		more := len(body) - (limit - 1)
 		note := fmt.Sprintf("    … %d more lines — the whole request is in the log above", more)
-		if m.apHold { // not in the log: it was cut only because the screen is full
+		if !m.apLogged { // not in the log: it was cut only because the screen is full
 			note = fmt.Sprintf("    … %d more lines don't fit — a taller window, or less in the input, shows them", more)
 		}
 		body = append(body[:limit-1:limit-1], cDim.Render(note))
@@ -4164,6 +4168,14 @@ func (m *tuiModel) routeCall(e uiEvent) bool {
 		}
 		if m.lateCall == d {
 			m.lateCall = ""
+			// Its row was drawn from the approval; give it the call's number,
+			// or its result has nothing to pair with.
+			for i := len(m.runCalls) - 1; i >= 0; i-- {
+				if c := m.runCalls[i]; c.e.fields["call_seq"] == nil && runDetail(c.e) == d {
+					c.e.fields["call_seq"] = e.fields["call_seq"]
+					break
+				}
+			}
 			return true
 		}
 	}
@@ -4173,23 +4185,26 @@ func (m *tuiModel) routeCall(e uiEvent) bool {
 
 // routeResult draws the result of the tracked call it belongs to, and reports
 // whether e was one. Calls that change nothing run side by side (two web
-// fetches in one turn), so a result is paired by its call's id, not taken to
-// be the newest call's (found by review: the first fetch's page went under
-// the second's URL). The call's "run shell" / "web fetch" turns green or red;
-// the output itself is not colored.
+// fetches in one turn), so a result is paired by its call's number (the
+// agent's call_seq), not taken to be the newest call's (found by review: the
+// first fetch's page went under the second's URL). A result whose call is no
+// longer tracked is drawn on its own. The call's "run shell" / "web fetch"
+// turns green or red; the output itself is not colored.
 func (m *tuiModel) routeResult(e uiEvent) bool {
 	if e.kind != "observation" || len(m.runCalls) == 0 {
 		return false
 	}
-	id, _ := e.fields["call_id"].(string)
-	var c *callRef
-	for i := len(m.runCalls) - 1; i >= 0 && c == nil; i-- {
-		if cid, _ := m.runCalls[i].e.fields["call_id"].(string); cid == id {
-			c = m.runCalls[i]
+	c := m.runCalls[len(m.runCalls)-1]
+	if seq := e.fields["call_seq"]; seq != nil {
+		c = nil
+		for i := len(m.runCalls) - 1; i >= 0 && c == nil; i-- {
+			if m.runCalls[i].e.fields["call_seq"] == seq {
+				c = m.runCalls[i]
+			}
 		}
-	}
-	if id == "" || c == nil { // no id to pair by: the newest call, as a task runs them
-		c = m.runCalls[len(m.runCalls)-1]
+		if c == nil {
+			return false
+		}
 	}
 	tool, _ := e.fields["tool"].(string)
 	ct, _ := c.e.fields["tool"].(string)

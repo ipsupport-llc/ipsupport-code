@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -42,8 +43,8 @@ func TestApprovalWaitIsConfigurable(t *testing.T) {
 	}
 
 	// Seconds past what a Duration holds wrapped to a negative wait.
-	applyApprovalWait(9223372037)
+	applyApprovalWait(math.MaxInt)
 	if approvalTimeout <= 0 || approvalTimeout > 24*time.Hour {
-		t.Errorf("approval_wait_seconds 9223372037 → %v, want at most a day", approvalTimeout)
+		t.Errorf("approval_wait_seconds %d → %v, want at most a day", math.MaxInt, approvalTimeout)
 	}
 }

@@ -1358,12 +1358,13 @@ func cost(rows []cfgRow) int {
 
 var approvalWaitCycle = []int{60, 120, 300, 600, 1800}
 
-// approvalWaitLabel renders the approval wait for the panel (0 = the built-in 2m).
+// approvalWaitLabel renders the approval wait for the panel (0 = the built-in
+// 2m), as applyApprovalWait applies it: at most a day.
 func approvalWaitLabel(sec int) string {
 	if sec <= 0 {
 		return "2m (default)"
 	}
-	return (time.Duration(sec) * time.Second).String()
+	return (time.Duration(min(sec, 24*60*60)) * time.Second).String()
 }
 
 // runTimeoutLabel renders the run timeout for the panel (0 = the built-in 60s).

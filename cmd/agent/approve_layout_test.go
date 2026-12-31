@@ -300,20 +300,22 @@ func TestATallRunApprovalIsWholeInTheLog(t *testing.T) {
 
 // Calls that change nothing run side by side, so a result can come in after
 // the next call: two web fetches in one turn, the first answering last. Each
-// result goes with its own call, paired by id — not with the newest call.
+// result goes with its own call, paired by the agent's call number — not with
+// the newest call, and not by the model's call id, which weak models leave
+// empty.
 func TestParallelResultsGoWithTheirOwnCalls(t *testing.T) {
 	m := newTestTUI(t)
 	m.state = stRunning
-	fetch := func(id, url string) eventMsg {
-		return eventMsg{kind: "tool_call", fields: map[string]any{"call_id": id, "tool": "web", "action": "fetch", "params": map[string]any{"url": url}}}
+	fetch := func(seq int64, url string) eventMsg {
+		return eventMsg{kind: "tool_call", fields: map[string]any{"call_seq": seq, "tool": "web", "action": "fetch", "params": map[string]any{"url": url}}}
 	}
-	result := func(id, content string, isErr bool) eventMsg {
-		return eventMsg{kind: "observation", fields: map[string]any{"call_id": id, "tool": "web", "action": "fetch", "is_error": isErr, "content": content}}
+	result := func(seq int64, content string, isErr bool) eventMsg {
+		return eventMsg{kind: "observation", fields: map[string]any{"call_seq": seq, "tool": "web", "action": "fetch", "is_error": isErr, "content": content}}
 	}
-	m.Update(fetch("c1", "https://a.example"))
-	m.Update(fetch("c2", "https://b.example"))
-	m.Update(result("c1", "page A", false))
-	m.Update(result("c2", "not found", true))
+	m.Update(fetch(1, "https://a.example"))
+	m.Update(fetch(2, "https://b.example"))
+	m.Update(result(1, "page A", false))
+	m.Update(result(2, "not found", true))
 	if len(m.runCalls) != 2 || m.runCalls[0].obs == nil || m.runCalls[1].obs == nil {
 		t.Fatal("a result was not paired with a call")
 	}
@@ -325,5 +327,42 @@ func TestParallelResultsGoWithTheirOwnCalls(t *testing.T) {
 	}
 	if countIn(m.history, "↳") != 1 {
 		t.Error("the late result of the first call is not labelled with its call")
+	}
+}
+
+// A run call answered before its event arrived is drawn from the approval,
+// and the late event is dropped — its number must still reach that row, or
+// the result has nothing to pair with.
+func TestALateRunCallStillGetsItsResult(t *testing.T) {
+	m := newTestTUI(t)
+	m.state = stRunning
+	m.Update(approvalMsg{kind: "run", detail: "go vet ./...", reply: make(chan bool, 1)})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m.Update(eventMsg{kind: "tool_call", fields: map[string]any{"call_seq": int64(7), "tool": "run", "action": "shell", "params": map[string]any{"command": "go vet ./..."}}})
+	m.Update(eventMsg{kind: "observation", fields: map[string]any{"call_seq": int64(7), "tool": "run", "action": "shell", "content": "exit 0"}})
+	if n := len(m.runCalls); n != 1 || m.runCalls[0].obs == nil {
+		t.Errorf("the answered call's result was not paired with its row (%d rows)", n)
+	}
+}
+
+// A request that fits the panel on arrival but is cut because the input grew
+// is not in the log, and the panel must not say it is.
+func TestACutRequestNotInTheLogSaysSo(t *testing.T) {
+	m := newTestTUI(t) // 120×30
+	m.state = stRunning
+	var lines []string
+	for i := 1; i <= 15; i++ {
+		lines = append(lines, fmt.Sprintf("line-%02d", i))
+	}
+	m.Update(approvalMsg{kind: "write", detail: strings.Join(lines, "\n"), reply: make(chan bool, 1)})
+	m.input.SetValue(strings.Repeat("typed\n", 9) + "typed")
+	m.syncInputHeight()
+	screen := ansi.Strip(m.View())
+	if strings.Contains(screen, "the whole request is in the log above") {
+		t.Errorf("the panel says the request is in the log, but it was never logged:\n%s", screen)
+	}
+	if !strings.Contains(screen, "don't fit") {
+		t.Errorf("the request was not cut; make the input taller:\n%s", screen)
 	}
 }

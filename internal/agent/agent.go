@@ -3338,7 +3338,13 @@ func (a *Agent) anyMutating(calls []llm.ToolCall) bool {
 	return false
 }
 
+// callSeq numbers tool calls for the UI, which pairs each result with its
+// call by it. Not the model's call id: weak local models leave that empty or
+// use the same one for every call.
+var callSeq atomic.Int64
+
 func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool) {
+	seq := callSeq.Add(1)
 	// Judged as it will run: a missing or garbled action is recovered here, not
 	// only inside Dispatch after every check below has passed it by.
 	rc := resolveCall(a.reg, c)
@@ -3350,8 +3356,8 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 		label = c.Name
 	}
 	if rc.refuse != "" {
-		a.emit("tool_call", map[string]any{"call_id": c.ID, "tool": name, "action": action, "params": params})
-		a.emit("observation", map[string]any{"call_id": c.ID, "tool": name, "action": action, "is_error": true, "content": rc.refuse})
+		a.emit("tool_call", map[string]any{"call_seq": seq, "tool": name, "action": action, "params": params})
+		a.emit("observation", map[string]any{"call_seq": seq, "tool": name, "action": action, "is_error": true, "content": rc.refuse})
 		return llm.ToolResult(c.ID, c.Name, rc.refuse), true
 	}
 
@@ -3373,7 +3379,7 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 		// See internal/risk's context carrier for why a field would be wrong.
 		ctx, riskNote = f(ctx, name, action, params)
 	}
-	a.emit("tool_call", map[string]any{"call_id": c.ID, "tool": name, "action": action, "params": params, "risk": riskNote})
+	a.emit("tool_call", map[string]any{"call_seq": seq, "tool": name, "action": action, "params": params, "risk": riskNote})
 
 	// Plan mode backstop: refuse mutating calls even if the model ignores the
 	// directive, so a weak model can't change anything while planning.
@@ -3382,13 +3388,13 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 		if a.readOnly {
 			msg = fmt.Sprintf("read-only mode — %s was NOT run: nothing may be changed. Don't retry it; say in your answer what you would change.", label)
 		}
-		a.emit("observation", map[string]any{"call_id": c.ID, "tool": name, "action": action, "is_error": true, "content": msg})
+		a.emit("observation", map[string]any{"call_seq": seq, "tool": name, "action": action, "is_error": true, "content": msg})
 		return llm.ToolResult(c.ID, c.Name, msg), true
 	}
 
 	if f := a.callGate; f != nil {
 		if msg := f(ctx, name, action, params); msg != "" {
-			a.emit("observation", map[string]any{"call_id": c.ID, "tool": name, "action": action, "is_error": true, "content": msg})
+			a.emit("observation", map[string]any{"call_seq": seq, "tool": name, "action": action, "is_error": true, "content": msg})
 			return llm.ToolResult(c.ID, c.Name, msg), true
 		}
 	}
@@ -3436,7 +3442,7 @@ func (a *Agent) execOne(ctx context.Context, c llm.ToolCall) (llm.Message, bool)
 		content = a.words(content)
 	}
 	a.emit("observation", map[string]any{
-		"call_id": c.ID, "tool": name, "action": action, "is_error": res.IsError, "content": content,
+		"call_seq": seq, "tool": name, "action": action, "is_error": res.IsError, "content": content,
 		"path": params["path"], // lets the UI pick a syntax lexer by extension
 	})
 	if res.Diff != "" {

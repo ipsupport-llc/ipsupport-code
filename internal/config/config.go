@@ -697,9 +697,10 @@ func SaveLocalModel(name string, l LLM) error {
 // WorkspaceKeys names the top-level settings this workspace's own config file
 // sets — the ones that win over the global file on every load. The panel says
 // so on those rows: a change saved globally there is undone at the next start.
-// The connection (llm, providers) and telemetry are not among them: Load pins
-// those to the global file whatever the workspace says (a workspace's own
-// keyless providers are added beside them, never saved there).
+// The connection (llm, providers), telemetry and approval_wait_seconds are not
+// among them: Load pins those to the global file whatever the workspace says
+// (a workspace's own keyless providers are added beside them, never saved
+// there).
 func WorkspaceKeys(workspace string) map[string]bool {
 	abs, err := filepath.Abs(workspace)
 	if err != nil {
@@ -716,7 +717,7 @@ func WorkspaceKeys(workspace string) map[string]bool {
 	out := map[string]bool{}
 	for k := range m {
 		switch k {
-		case "llm", "providers", "telemetry":
+		case "llm", "providers", "telemetry", "approval_wait_seconds":
 		default:
 			out[k] = true
 		}

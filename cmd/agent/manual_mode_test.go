@@ -42,7 +42,7 @@ func TestManualModeAsksBeforeEveryChange(t *testing.T) {
 			t.Errorf("%s %s in manual: asked %d time(s), result %q — want one prompt and a plain refusal", c.name, c.action, ap.calls-before, msg)
 		}
 	}
-	for _, action := range []string{"read", "list", "find", "search"} {
+	for _, action := range []string{"read", "list", "find", "search", "query"} {
 		before := ap.calls
 		if msg := gate(ctx, "file", action, note); msg != "" || ap.calls != before {
 			t.Errorf("file %s in manual was stopped: %q", action, msg)

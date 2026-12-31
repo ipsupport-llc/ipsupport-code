@@ -1060,6 +1060,14 @@ edit at your own risk.)
   (`retain` auto-purges on startup) so the memory doesn't accrete junk forever.
 - **Code search.** The `file` tool's `search` action greps the workspace by regex
   (`file:line: match`), skipping VCS/dep/build dirs and binaries — no external `grep`.
+- **JSON/YAML lookups.** The `file` tool's `query` action returns one part of a
+  JSON or YAML file: `select=".scripts.test"`, `".items[0].name"`, `".items[*].id"`
+  (a list, one per element), `".[\"my-key\"]"`, `".items[-1]"`, and `| keys`,
+  `| length`, `| type` at the end. It only reads, inside the workspace like
+  `read`, so it never asks — where `Get-Content … | ConvertFrom-Json` or `jq` is a
+  shell command and an approval prompt. YAML anchors and merge keys are followed,
+  a file with several documents is a list of them, and a wrong key gets back the
+  keys that are there. Not a full jq: no filters or `select()`.
 - **Session memory.** Remembers your goals and its answers across turns and across
   restarts, kept per workspace **and per agent name** (`sessions/<name>.json` in the
   workspace's state directory).

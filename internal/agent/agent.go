@@ -1429,7 +1429,7 @@ func changedFiles(msgs []llm.Message, reg *tool.Registry, done bool) []string {
 				continue
 			}
 			switch rc.action {
-			case "read", "list", "find", "search":
+			case "read", "list", "find", "search", "query":
 				continue // read-only — not something the next task needs to be told "already happened"
 			}
 			k := i + 1 + j

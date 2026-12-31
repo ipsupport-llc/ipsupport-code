@@ -308,7 +308,7 @@ func policyVerdict(pol *policy.Engine, name, action string, params map[string]an
 				return risk.VerdictDeny
 			}
 			return fromDecision(d)
-		case "read", "list", "find", "search":
+		case "read", "list", "find", "search", "query":
 			if err := pol.Read(path); err != nil {
 				return risk.VerdictDeny
 			}

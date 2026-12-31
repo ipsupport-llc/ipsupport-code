@@ -70,6 +70,7 @@ func NewFile(p *policy.Engine, ap Approver, snap Snapshotter) Tool {
 			{Name: "list", Params: []Param{Opt("path", "str", ".")}, Run: f.list},
 			{Name: "find", Params: []Param{Req("pattern", "str"), Opt("path", "str", ".")}, Note: "(glob names, e.g. **/*.go)", Run: f.find},
 			{Name: "search", Params: []Param{Req("query", "str"), Opt("path", "str", ".")}, Note: "(regex; file:line: match)", Run: f.search},
+			{Name: "query", Params: []Param{Req("path", "str"), Opt("select", "str", ".")}, Note: queryNote, Run: f.query},
 			{Name: "mkdir", Mutates: true, Params: []Param{Req("path", "str")}, Run: f.mkdir},
 		},
 		// When a model omits "action", recover a READ-ONLY intent from the params
@@ -80,6 +81,8 @@ func NewFile(p *policy.Engine, ap Approver, snap Snapshotter) Tool {
 			switch {
 			case !isEmpty(p["content"]) || !isEmpty(p["edits"]) || !isEmpty(p["find"]):
 				return "" // looks like a write/edit — don't guess a mutation
+			case !isEmpty(p["select"]):
+				return "query"
 			case !isEmpty(p["query"]):
 				return "search"
 			case !isEmpty(p["pattern"]):

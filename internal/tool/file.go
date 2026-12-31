@@ -353,6 +353,7 @@ func (f *fileTool) search(ctx context.Context, a Args) Result {
 			return nil
 		}
 		rel, _ := filepath.Rel(abs, p)
+		rel = filepath.ToSlash(rel) // as find shows paths: / on every system
 		for i, line := range strings.Split(string(data), "\n") {
 			if !re.MatchString(line) {
 				continue

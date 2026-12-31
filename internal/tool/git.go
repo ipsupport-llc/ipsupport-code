@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -119,6 +120,8 @@ func localGitPath(v string) bool {
 	switch {
 	case strings.HasPrefix(v, "file:"):
 		return true
+	case windowsPaths && driveLetter(v): // C:x is a path there, not host C
+		return true
 	case strings.Contains(v, "://"):
 		return false
 	case strings.HasPrefix(v, "/"), strings.HasPrefix(v, "."), strings.HasPrefix(v, "~"), filepath.IsAbs(v):
@@ -130,7 +133,10 @@ func localGitPath(v string) bool {
 
 // checkLocalGitPath keeps a local repository path inside the jail: cloning or
 // fetching from one outside reads files the jail exists to keep out, and
-// pushing to one writes there (found by review).
+// pushing to one writes there (found by review). A bare word is checked too:
+// where git takes it as a path (clone mirror, or a remote that isn't one) it
+// is ./mirror, and a link there could point anywhere. A remote's name passes,
+// as it resolves into the workspace.
 func (g *gitTool) checkLocalGitPath(v string) error {
 	if strings.HasPrefix(v, "$") || strings.HasPrefix(v, "%") {
 		// "$env:HOME/repo" reads as host:path to localGitPath, and git then
@@ -139,7 +145,7 @@ func (g *gitTool) checkLocalGitPath(v string) error {
 			return err
 		}
 	}
-	if !localGitPath(v) {
+	if !localGitPath(v) && strings.Contains(v, ":") {
 		return nil
 	}
 	_, err := g.resolveLocalGit(v)
@@ -148,26 +154,67 @@ func (g *gitTool) checkLocalGitPath(v string) error {
 
 // resolveLocalGit is the absolute path git will open for a local repository
 // argument, or the jail's error. A file:// URL is read the way git reads it:
-// file://localhost/x is /x, and %2e%2e is "..".
+// file://localhost/x is /x, and %2e%2e is "..". Windows reads more of it:
+// file://C:\x and file:///C:/x are C:\x, \x is the root of the drive git runs
+// on, C:x is x in the current directory of drive C:, and a host part is a
+// network share (git opened file://localhost/C$/x as \\localhost\C$\x),
+// which no jail can hold.
 func (g *gitTool) resolveLocalGit(v string) (string, error) {
+	outside := errors.New("a local repository outside the workspace isn't reachable from here: " + v)
 	p := strings.TrimPrefix(v, "file:")
 	if rest, ok := strings.CutPrefix(v, "file://"); ok {
-		if !strings.HasPrefix(rest, "/") { // a host part: git only takes this machine's
+		// Decoded first, as git does before it finds the host: file://a%2fx/y
+		// is host a, path /x/y. A bad escape fails Go's decoding whole, while
+		// git decodes the good ones around it (%2e%2e/x%zz is ../x%zz to git),
+		// so it is refused.
+		dec, err := url.PathUnescape(rest)
+		if err != nil {
+			return "", outside
+		}
+		rest = dec
+		switch {
+		case windowsPaths:
+			if !strings.HasPrefix(rest, "/") && !driveLetter(rest) {
+				return "", outside
+			}
+		case !strings.HasPrefix(rest, "/"): // a host part: git only takes this machine's
 			rest = rest[strings.IndexByte(rest+"/", '/'):]
 		}
-		if dec, err := url.PathUnescape(rest); err == nil {
-			rest = dec
+		if windowsPaths && strings.HasPrefix(rest, "/") && driveLetter(rest[1:]) {
+			rest = rest[1:]
 		}
 		p = rest
+	}
+	if windowsPaths && (strings.ContainsAny(p[:min(len(p), 1)], `/\`) && filepath.VolumeName(p) == "" || driveLetter(p) && !filepath.IsAbs(p)) {
+		wd, err := g.pol.Resolve(".")
+		if err != nil {
+			return "", err
+		}
+		switch {
+		case !driveLetter(p): // \x: the root of the drive git runs on
+			p = filepath.VolumeName(wd) + p
+		case strings.EqualFold(p[:2], filepath.VolumeName(wd)): // C:x on git's own drive: from where it runs
+			p = filepath.Join(wd, p[2:])
+		default: // C:x on another drive: from wherever that drive was last
+			return "", outside
+		}
 	}
 	abs, err := g.pol.Resolve(p)
 	if err != nil {
 		if errors.Is(err, policy.ErrNotShellExpanded) {
 			return "", err // its own hint says where the path meant
 		}
-		return "", errors.New("a local repository outside the workspace isn't reachable from here: " + v)
+		return "", outside
 	}
 	return abs, nil
+}
+
+// windowsPaths: git reads paths the Windows way (see resolveLocalGit).
+var windowsPaths = runtime.GOOS == "windows"
+
+// driveLetter reports whether s starts with a Windows drive, like C: or c:\.
+func driveLetter(s string) bool {
+	return len(s) >= 2 && s[1] == ':' && ('a' <= s[0]|0x20 && s[0]|0x20 <= 'z')
 }
 
 func (g *gitTool) clone(ctx context.Context, a Args) Result {
@@ -343,10 +390,10 @@ func (g *gitTool) runNetTo(ctx context.Context, action, remote string, args ...s
 		// fails for a remote given as a URL, which ls-remote still expands.
 		u := Result{IsError: true}
 		if action == "push" {
-			u = g.run(ctx, action, false, "remote", "get-url", "--push", "--all", "--", target)
+			u = g.output(ctx, action, "remote", "get-url", "--push", "--all", "--", target)
 		}
 		if u.IsError {
-			u = g.run(ctx, action, false, "ls-remote", "--get-url", "--", target)
+			u = g.output(ctx, action, "ls-remote", "--get-url", "--", target)
 		}
 		if !u.IsError && strings.HasSuffix(u.Content, "…[truncated]") {
 			// The URLs beyond the cap would go unchecked while git used them all.
@@ -467,7 +514,7 @@ func (g *gitTool) diff(ctx context.Context, a Args) Result {
 	if p != "" {
 		nameArgs = append(nameArgs, "--", p)
 	}
-	namesRes := g.run(ctx, "diff", false, nameArgs...)
+	namesRes := g.output(ctx, "diff", nameArgs...)
 	if namesRes.IsError {
 		return namesRes
 	}
@@ -552,7 +599,7 @@ func (g *gitTool) checkPathPolicy(path string) error {
 // to resolve --name-only's repo-root-relative output into pathspecs that are
 // unambiguous regardless of the current effective directory.
 func (g *gitTool) repoRoot(ctx context.Context) (string, error) {
-	res := g.run(ctx, "diff", false, "rev-parse", "--show-toplevel")
+	res := g.output(ctx, "diff", "rev-parse", "--show-toplevel")
 	if res.IsError {
 		return "", errors.New(res.Content)
 	}
@@ -588,7 +635,7 @@ func (g *gitTool) show(ctx context.Context, a Args) Result {
 		if err := g.checkRevPathPolicy(ctx, path); err != nil {
 			return Err(err.Error())
 		}
-	} else if kind := g.run(ctx, "show", false, "cat-file", "-t", ref); !kind.IsError && strings.TrimSpace(kind.Content) == "blob" {
+	} else if kind := g.output(ctx, "show", "cat-file", "-t", ref); !kind.IsError && strings.TrimSpace(kind.Content) == "blob" {
 		// A raw object ID names a file's content with no path to check: a
 		// committed .env came back whole (found by review). The <rev>:<path>
 		// form goes through the same jail and secret checks file.read applies.
@@ -650,7 +697,7 @@ func (g *gitTool) add(ctx context.Context, a Args) Result {
 	// them. --dry-run prints exactly the paths the real add would take, the same
 	// enumerate-then-check shape diff already uses.
 	dry := append([]string{"add", "--dry-run", "--ignore-missing", "--"}, paths...)
-	listed := g.run(ctx, "add", false, dry...)
+	listed := g.output(ctx, "add", dry...)
 	// Fail closed. The list comes through the same output cap the model sees,
 	// and a list cut short was checked only up to the cut — the rest was then
 	// staged unchecked (found by review). A dry-run that errors checked nothing.
@@ -706,8 +753,8 @@ func (g *gitTool) commit(ctx context.Context, a Args) Result {
 	// Deletions are left out of the check (--diff-filter=d): committing the
 	// removal of a tracked .env is the cleanup, not a leak. The approval still
 	// names everything staged.
-	listed := g.run(ctx, "commit", false, "diff", "--cached", "--name-only", "-z")
-	check := g.run(ctx, "commit", false, "diff", "--cached", "--name-only", "--diff-filter=d", "-z")
+	listed := g.output(ctx, "commit", "diff", "--cached", "--name-only", "-z")
+	check := g.output(ctx, "commit", "diff", "--cached", "--name-only", "--diff-filter=d", "-z")
 	for _, r := range []Result{listed, check} {
 		if r.IsError {
 			return Err("could not check what is staged, so nothing was committed: " + r.Content)
@@ -789,6 +836,19 @@ func (g *gitTool) run(ctx context.Context, action string, mutating bool, args ..
 // part of the approval text — what the user is asked to approve is the command
 // they would have typed, not our hardening.
 func (g *gitTool) runWith(ctx context.Context, action string, mutating bool, timeout time.Duration, extraEnv, gitFlags []string, note string, args ...string) Result {
+	return g.runGit(ctx, action, mutating, timeout, extraEnv, gitFlags, note, false, args...)
+}
+
+// output runs a read-only git command whose output the tool parses rather
+// than shows: stdout only. Git writes warnings to stderr (Git for Windows'
+// default core.autocrlf adds "LF will be replaced by CRLF" for every LF file),
+// and mixed in they became part of the first file name, so diff came back
+// empty. When git fails, stderr still says why.
+func (g *gitTool) output(ctx context.Context, action string, args ...string) Result {
+	return g.runGit(ctx, action, false, defaultRunTimeout, nil, nil, "", true, args...)
+}
+
+func (g *gitTool) runGit(ctx context.Context, action string, mutating bool, timeout time.Duration, extraEnv, gitFlags []string, note string, stdoutOnly bool, args ...string) Result {
 	if mutating {
 		if ok, gone := Ask(ctx, g.ap, "git", "git "+strings.Join(args, " ")+note); !ok {
 			if gone != "" {
@@ -833,6 +893,11 @@ func (g *gitTool) runWith(ctx context.Context, action string, mutating bool, tim
 	procgroup.Set(cmd)
 	out := textutil.NewBoundedWriter(g.maxOut)
 	cmd.Stdout, cmd.Stderr = out, out
+	var stderr *textutil.BoundedWriter
+	if stdoutOnly {
+		stderr = textutil.NewBoundedWriter(g.maxOut)
+		cmd.Stderr = stderr
+	}
 	runErr := cmd.Run()
 
 	body := strings.TrimRight(out.String(), "\n")
@@ -851,6 +916,12 @@ func (g *gitTool) runWith(ctx context.Context, action string, mutating bool, tim
 		case cctx.Err() == context.DeadlineExceeded:
 			return Err("git " + action + " timed out")
 		case errors.As(runErr, &ee):
+			if stderr != nil && strings.TrimSpace(stderr.String()) != "" {
+				body = strings.TrimRight(stderr.String(), "\n")
+				if stderr.Truncated {
+					body += "\n…[truncated]"
+				}
+			}
 			if body == "" {
 				body = runErr.Error()
 			}

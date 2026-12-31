@@ -2505,8 +2505,10 @@ func (a *app) completePath(prefix string) (string, []string) {
 			}
 			return nil
 		}
-		if rel, e := filepath.Rel(base, p); e == nil && strings.HasPrefix(rel, prefix) {
-			matches = append(matches, rel)
+		// Forward slashes on every system: that is what the user types after @,
+		// and the file tool reads either kind on Windows.
+		if rel, e := filepath.Rel(base, p); e == nil && strings.HasPrefix(filepath.ToSlash(rel), prefix) {
+			matches = append(matches, filepath.ToSlash(rel))
 			if len(matches) >= 200 {
 				return filepath.SkipAll
 			}

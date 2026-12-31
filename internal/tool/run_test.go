@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,17 +46,18 @@ func TestRunAppliesCmdWrapper(t *testing.T) {
 	}
 	var gotName string
 	var gotArgs []string
+	wantName, wantArgs := Shell("").argv("echo original") // sh -c off Windows, PowerShell on it
 	wrap := func(name string, args []string) (string, []string) {
 		gotName, gotArgs = name, args
-		return "sh", []string{"-c", "echo WRAPPED"} // rewrite the command entirely
+		return Shell("").argv("echo WRAPPED") // rewrite the command entirely
 	}
 	tl := NewRun(e, yes(), 0, 0, "", wrap)
 	r := tl.Call(context.Background(), "shell", map[string]any{"command": "echo original"})
 	if r.IsError || !strings.Contains(r.Content, "WRAPPED") || strings.Contains(r.Content, "original") {
 		t.Errorf("wrapper not applied: %+v", r)
 	}
-	if gotName != "sh" || len(gotArgs) != 2 || gotArgs[1] != "echo original" {
-		t.Errorf("wrapper saw %s %v, want sh [-c echo original]", gotName, gotArgs)
+	if gotName != wantName || !slices.Equal(gotArgs, wantArgs) {
+		t.Errorf("wrapper saw %s %v, want %s %v", gotName, gotArgs, wantName, wantArgs)
 	}
 }
 

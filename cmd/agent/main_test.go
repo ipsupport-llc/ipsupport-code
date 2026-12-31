@@ -3640,7 +3640,7 @@ func TestAgentsPanelExternalRows(t *testing.T) {
 
 	// the "+ add CLI tool" row (after the profile and "+ add new") → in-panel picker
 	binDir := t.TempDir() // a fake `codex` on PATH so the picker sees ✓ installed
-	os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	testScript(t, binDir, "codex", "exit 0", "exit /b 0")
 	t.Setenv("PATH", binDir)
 	setHome(t, t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir()) // add-tool persists via SaveAgents
@@ -3973,11 +3973,8 @@ func TestExternalAgentReportsTheFilesItCreated(t *testing.T) {
 
 	// An agent that commits what it made: nothing is untracked and the working
 	// tree matches the index, yet the work has to show.
-	script := filepath.Join(t.TempDir(), "commit.sh")
-	body := "#!/bin/sh\necho hi > committed.txt && git add committed.txt && git -c user.name=t -c user.email=t@t commit -q -m add\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	commit := "git add committed.txt && git -c user.name=t -c user.email=t@t commit -q -m add"
+	script := testScript(t, t.TempDir(), "commit", "echo hi > committed.txt && "+commit, "echo hi> committed.txt && "+commit)
 	a.cfg.Agents["ci"] = config.AgentProfile{Kind: "external", Command: script}
 	out, err = a.spawnAgent(context.Background(), "ci", "commit it", "")
 	if err != nil {
@@ -5050,10 +5047,8 @@ func TestExternalAgentOutsideGitSaysChangesAreNotListed(t *testing.T) {
 
 	// Decided before the run: an agent that makes the dir a repository and
 	// commits there still gets the note.
-	initer := filepath.Join(t.TempDir(), "init.sh")
-	if err := os.WriteFile(initer, []byte("#!/bin/sh\ngit init -q && echo x > f && git add f && git -c user.name=t -c user.email=t@t commit -qm x\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	commit := "git add f && git -c user.name=t -c user.email=t@t commit -qm x"
+	initer := testScript(t, t.TempDir(), "init", "git init -q && echo x > f && "+commit, "git init -q && echo x> f && "+commit)
 	fresh := t.TempDir()
 	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(fresh))
 	a.cfg.Agents["init"] = config.AgentProfile{Kind: "external", Command: initer}
@@ -5825,6 +5820,9 @@ func TestRewindPreview(t *testing.T) {
 func TestSnapFileTreatsUnreadableAsExistingNotCreated(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root ignores file permissions")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod can't make a file unreadable on Windows")
 	}
 	ws := t.TempDir()
 	cfg := config.Default()
@@ -11580,7 +11578,7 @@ func TestLeafRunOverTheClient(t *testing.T) {
 	var results []string
 	for _, m := range req.Messages {
 		if m.Role == "tool" {
-			results = append(results, m.Content)
+			results = append(results, strings.ReplaceAll(m.Content, "\r\n", "\n")) // Windows ends lines with CRLF
 		}
 	}
 	if len(results) != 3 || !strings.Contains(results[1], "two") || strings.Contains(results[1], "three") || !strings.Contains(results[2], "one\ntwo\nthree") {
@@ -11589,4 +11587,18 @@ func TestLeafRunOverTheClient(t *testing.T) {
 	if !strings.Contains(bodies[0], `"name":"Read"`) || strings.Contains(bodies[0], `"name":"file"`) {
 		t.Error("the request did not carry the Leaf catalog")
 	}
+}
+
+// testScript writes an executable script and returns its path: sh off
+// Windows, a batch file on Windows, where a #! line means nothing.
+func testScript(t *testing.T, dir, name, sh, bat string) string {
+	t.Helper()
+	p, body := filepath.Join(dir, name), "#!/bin/sh\n"+sh+"\n"
+	if runtime.GOOS == "windows" {
+		p, body = p+".bat", "@echo off\r\n"+bat+"\r\n"
+	}
+	if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

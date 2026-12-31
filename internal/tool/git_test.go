@@ -381,7 +381,8 @@ func TestGitDiffFromSubdirResolvesRepoRootRelativePaths(t *testing.T) {
 // Git warns on stderr, and the tool read the file list from both streams: with
 // core.autocrlf on (Git for Windows' default) every LF file gets "LF will be
 // replaced by CRLF", which became part of the first name, and diff came back
-// empty. The staged-secret check on commit reads the same kind of list.
+// empty. The staged-secret check on commit reads the same kind of list; git
+// prints no such warning for it here, so that part only checks it still holds.
 func TestGitWarningsStayOutOfFileLists(t *testing.T) {
 	dir := initRepo(t)
 	git := func(args ...string) {
@@ -1127,6 +1128,31 @@ func TestGitRunsThroughItsWrapper(t *testing.T) {
 	}
 	if len(got) == 0 || got[0] != "git" || !strings.Contains(strings.Join(got, " "), "status") {
 		t.Errorf("the wrapper saw %q, want git … status", got)
+	}
+}
+
+// A bare word is a path where git takes it as one: clone mirror clones
+// ./mirror, and so does fetch mirror when no remote has that name. A link
+// named mirror in the workspace could point at any repository. And a bad
+// %-escape made Go give up decoding while git decoded the rest.
+func TestGitBareWordsAndBadEscapesStayInTheJail(t *testing.T) {
+	outside, ws := initRepo(t), initRepo(t)
+	exec.Command("git", "-C", outside, "commit", "--allow-empty", "-qm", "seed").Run()
+	tl := gitToolFor(t, ws, yes())
+	ctx := context.Background()
+	if os.Symlink(outside, filepath.Join(ws, "mirror")) == nil {
+		for action, args := range map[string]map[string]any{
+			"clone": {"url": "mirror", "dir": "copy"},
+			"fetch": {"remote": "mirror"},
+		} {
+			if r := tl.Call(ctx, action, args); !r.IsError || !strings.Contains(r.Content, "outside the workspace") {
+				t.Errorf("%s through a link out of the jail: %+v", action, r)
+			}
+		}
+	}
+	bad := "file://" + filepath.ToSlash(ws) + "/%2e%2e/" + filepath.Base(outside) + "%zz"
+	if r := tl.Call(ctx, "clone", map[string]any{"url": bad, "dir": "c-bad"}); !r.IsError || !strings.Contains(r.Content, "outside the workspace") {
+		t.Errorf("clone %q with a bad escape: %+v", bad, r)
 	}
 }
 

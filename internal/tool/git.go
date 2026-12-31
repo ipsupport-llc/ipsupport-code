@@ -133,7 +133,10 @@ func localGitPath(v string) bool {
 
 // checkLocalGitPath keeps a local repository path inside the jail: cloning or
 // fetching from one outside reads files the jail exists to keep out, and
-// pushing to one writes there (found by review).
+// pushing to one writes there (found by review). A bare word is checked too:
+// where git takes it as a path (clone mirror, or a remote that isn't one) it
+// is ./mirror, and a link there could point anywhere. A remote's name passes,
+// as it resolves into the workspace.
 func (g *gitTool) checkLocalGitPath(v string) error {
 	if strings.HasPrefix(v, "$") || strings.HasPrefix(v, "%") {
 		// "$env:HOME/repo" reads as host:path to localGitPath, and git then
@@ -142,7 +145,7 @@ func (g *gitTool) checkLocalGitPath(v string) error {
 			return err
 		}
 	}
-	if !localGitPath(v) {
+	if !localGitPath(v) && strings.Contains(v, ":") {
 		return nil
 	}
 	_, err := g.resolveLocalGit(v)
@@ -168,9 +171,13 @@ func (g *gitTool) resolveLocalGit(v string) (string, error) {
 		case !strings.HasPrefix(rest, "/"): // a host part: git only takes this machine's
 			rest = rest[strings.IndexByte(rest+"/", '/'):]
 		}
-		if dec, err := url.PathUnescape(rest); err == nil {
-			rest = dec
+		// A bad escape fails Go's decoding whole, while git decodes the good
+		// ones around it: %2e%2e/x%zz is ../x%zz to git. Refuse it.
+		dec, err := url.PathUnescape(rest)
+		if err != nil {
+			return "", outside
 		}
+		rest = dec
 		if windowsPaths && strings.HasPrefix(rest, "/") && driveLetter(rest[1:]) {
 			rest = rest[1:]
 		}
@@ -909,6 +916,9 @@ func (g *gitTool) runGit(ctx context.Context, action string, mutating bool, time
 		case errors.As(runErr, &ee):
 			if stderr != nil && strings.TrimSpace(stderr.String()) != "" {
 				body = strings.TrimRight(stderr.String(), "\n")
+				if stderr.Truncated {
+					body += "\n…[truncated]"
+				}
 			}
 			if body == "" {
 				body = runErr.Error()

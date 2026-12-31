@@ -288,7 +288,22 @@ func packageManagerFor(exe string) (by, update string) {
 	if cmd := scoopUpdateFor(exe, scoopGlobalRoot(os.Getenv)); cmd != "" {
 		return "Scoop", cmd
 	}
+	if cmd := pkgUpgradeFor(exe); cmd != "" {
+		return "pkg", cmd
+	}
 	return "", ""
+}
+
+// pkgUpgradeFor recognises trinix's pkg: /pkg/bin holds links into
+// /pkg/store/ipsupport-code/<version>.
+func pkgUpgradeFor(exe string) string {
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	if strings.HasPrefix(filepath.ToSlash(exe), "/pkg/store/ipsupport-code/") {
+		return "pkg update && pkg upgrade ipsupport-code"
+	}
+	return ""
 }
 
 // scoopUpdateFor recognises Scoop's layout, <root>\apps\ipsupport-code\<version

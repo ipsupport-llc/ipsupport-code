@@ -381,6 +381,11 @@ func TestARequestCutLaterGoesToTheLog(t *testing.T) {
 	if countIn(m.history, "line-15") == 0 {
 		t.Error("after ctrl+l the only whole copy is gone")
 	}
+	m.history = m.history[:0] // as /clear and /new do
+	m.Update(spinner.TickMsg{})
+	if countIn(m.history, "line-15") == 0 {
+		t.Error("after the log was cleared the only whole copy is gone")
+	}
 }
 
 // Sub-agent rows (the model can start them) take footer rows: a request that

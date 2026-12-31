@@ -145,8 +145,10 @@ type tuiModel struct {
 	apCall   *uiEvent
 	lateCall string
 	// apLogged is whether the pending request went to the log whole, so the
-	// panel may say so when it cuts it.
+	// panel may say so when it cuts it; apLogEnd is where that copy ends, so
+	// a log cleared under it is noticed.
 	apLogged bool
+	apLogEnd int
 
 	// sub-agent profile manager (stAgents): a list + a provider→model→name builder
 	agPhase     agentPhase
@@ -751,9 +753,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// In full, a run call too: its own entry in the log stops at
 			// maxRunCallLines, and the panel says the whole request is here
 			// (found by review: a long script's tail showed nowhere).
-			head, body := m.approvalLines(req)
-			m.push(head)
-			m.push(body...)
+			m.logPending()
 		}
 		m.apLogged = tall
 		//
@@ -1064,7 +1064,6 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// case below (its own "ctrl+r") can step to an older match.
 	case "ctrl+l":
 		m.history = m.history[:0]
-		m.apLogged = false // a pending request logged whole goes back in if the panel still cuts it
 		m.wrappedLog.Reset()
 		if m.ready {
 			m.vp.SetContent("")
@@ -4154,13 +4153,23 @@ func (m *tuiModel) footerRows() int {
 // shrank, or ctrl+l cleared the copy. Run after every message (Update), so
 // what y answers can always be read somewhere (found by review).
 func (m *tuiModel) keepPendingReadable() {
-	if m.pending == nil || m.apLogged || !m.approvalTooTall(*m.pending) {
+	if m.pending == nil {
 		return
 	}
+	if len(m.history) < m.apLogEnd { // ctrl+l, /clear, /new: the copy is gone
+		m.apLogged = false
+	}
+	if !m.apLogged && m.approvalTooTall(*m.pending) {
+		m.logPending()
+	}
+}
+
+// logPending puts the pending request in the log whole.
+func (m *tuiModel) logPending() {
 	head, body := m.approvalLines(*m.pending)
 	m.push(head)
 	m.push(body...)
-	m.apLogged = true
+	m.apLogged, m.apLogEnd = true, len(m.history)
 }
 
 // runDetail is what the run tool asks approval with for the call e — its

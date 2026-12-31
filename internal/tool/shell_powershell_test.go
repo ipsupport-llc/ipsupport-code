@@ -26,7 +26,7 @@ func TestPowerShellBehavesLikeShC(t *testing.T) {
 		} else if err != nil {
 			t.Fatal(err)
 		}
-		return string(out), code
+		return strings.ReplaceAll(string(out), "\r\n", "\n"), code // Windows ends lines with CRLF
 	}
 	for _, c := range []struct {
 		line, want string

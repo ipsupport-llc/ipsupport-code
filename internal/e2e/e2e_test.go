@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -317,6 +318,9 @@ func TestE2E_Binary(t *testing.T) {
 		t.Skip("go toolchain not found")
 	}
 	bin := filepath.Join(t.TempDir(), "ipsupport-code")
+	if runtime.GOOS == "windows" {
+		bin += ".exe" // exec looks a program up by its extension there
+	}
 	if out, err := exec.Command("go", "build", "-o", bin,
 		"github.com/ipsupport-llc/ipsupport-code/cmd/agent").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)

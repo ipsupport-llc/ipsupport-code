@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -330,7 +331,7 @@ func TestSaveProvidersRoundTrip(t *testing.T) {
 	if cfg.Provider != "openai" || cfg.Providers["openai"].APIKey != "sk-x" {
 		t.Errorf("providers not persisted: provider=%q providers=%+v", cfg.Provider, cfg.Providers)
 	}
-	if fi, _ := os.Stat(GlobalPath()); fi.Mode().Perm() != 0o600 {
+	if fi, _ := os.Stat(GlobalPath()); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 { // Windows has no mode bits, only ACLs
 		t.Errorf("config perms = %o, want 600 (holds API keys)", fi.Mode().Perm())
 	}
 }

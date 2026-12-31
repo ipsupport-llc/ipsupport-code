@@ -716,6 +716,9 @@ func Faccessat(dirfd int, path string, mode uint32, flags int) error {
 	if dirfd != AT_FDCWD && (len(path) == 0 || path[0] != '/') {
 		return ENOSYS
 	}
+	if flags != 0 {
+		return ENOTSUP
+	}
 	return syscall.Access(path, mode)
 }
 
@@ -804,12 +807,19 @@ func Uname(u *Utsname) error {
 
 func TimespecToNsec(ts Timespec) int64 { return ts.Sec*1e9 + ts.Nsec }
 func NsecToTimespec(nsec int64) Timespec {
-	return Timespec{Sec: nsec / 1e9, Nsec: nsec % 1e9}
+	sec, nsec := nsec/1e9, nsec%1e9
+	if nsec < 0 {
+		sec, nsec = sec-1, nsec+1e9
+	}
+	return Timespec{Sec: sec, Nsec: nsec}
 }
-func TimeToTimespec(t time.Time) (Timespec, error) { return NsecToTimespec(t.UnixNano()), nil }
-func TimevalToNsec(tv Timeval) int64               { return tv.Sec*1e9 + tv.Usec*1e3 }
+func TimeToTimespec(t time.Time) (Timespec, error) {
+	return Timespec{Sec: t.Unix(), Nsec: int64(t.Nanosecond())}, nil
+}
+func TimevalToNsec(tv Timeval) int64 { return tv.Sec*1e9 + tv.Usec*1e3 }
 func NsecToTimeval(nsec int64) Timeval {
-	return Timeval{Sec: nsec / 1e9, Usec: nsec % 1e9 / 1e3}
+	ts := NsecToTimespec(nsec + 999) // up to the next microsecond
+	return Timeval{Sec: ts.Sec, Usec: ts.Nsec / 1e3}
 }
 
 func Major(dev uint64) uint32          { return uint32(dev >> 8 & 0xfff) }
@@ -821,17 +831,24 @@ func ErrnoName(e syscall.Errno) string   { return e.Error() }
 
 // Select: trinix has poll, not select; the sets become a pollfd array.
 func Select(nfd int, r *FdSet, w *FdSet, e *FdSet, timeout *Timeval) (n int, err error) {
+	if nfd < 0 || nfd > FD_SETSIZE {
+		return -1, EINVAL
+	}
+	sets := [3]struct {
+		set       *FdSet
+		ask, tell int16 // what is asked of poll, and what of its answer counts
+	}{
+		{r, POLLIN, POLLIN | POLLHUP | POLLERR},
+		{w, POLLOUT, POLLOUT | POLLERR},
+		{e, POLLPRI, POLLPRI},
+	}
 	var fds []PollFd
 	for fd := 0; fd < nfd; fd++ {
 		var ev int16
-		if r != nil && r.IsSet(fd) {
-			ev |= POLLIN
-		}
-		if w != nil && w.IsSet(fd) {
-			ev |= POLLOUT
-		}
-		if e != nil && e.IsSet(fd) {
-			ev |= POLLPRI
+		for _, s := range sets {
+			if s.set != nil && s.set.IsSet(fd) {
+				ev |= s.ask
+			}
 		}
 		if ev != 0 {
 			fds = append(fds, PollFd{Fd: int32(fd), Events: ev})
@@ -844,27 +861,22 @@ func Select(nfd int, r *FdSet, w *FdSet, e *FdSet, timeout *Timeval) (n int, err
 	if _, err = Poll(fds, ms); err != nil {
 		return -1, err
 	}
-	for _, s := range []*FdSet{r, w, e} {
-		if s != nil {
-			s.Zero()
+	for _, p := range fds {
+		if p.Revents&POLLNVAL != 0 {
+			return -1, EBADF
+		}
+	}
+	for _, s := range sets {
+		if s.set != nil {
+			s.set.Zero()
 		}
 	}
 	for _, p := range fds {
-		hit := false
-		if r != nil && p.Revents&(POLLIN|POLLHUP|POLLERR) != 0 {
-			r.Set(int(p.Fd))
-			hit = true
-		}
-		if w != nil && p.Revents&(POLLOUT|POLLERR) != 0 {
-			w.Set(int(p.Fd))
-			hit = true
-		}
-		if e != nil && p.Revents&POLLPRI != 0 {
-			e.Set(int(p.Fd))
-			hit = true
-		}
-		if hit {
-			n++
+		for _, s := range sets {
+			if p.Events&s.ask != 0 && p.Revents&s.tell != 0 {
+				s.set.Set(int(p.Fd))
+				n++
+			}
 		}
 	}
 	return n, nil

@@ -49,8 +49,9 @@ fetch() {
 }
 
 tmp=$(mktemp -d)
-# trinix's sh has no trap: there the end of the script does it
+# trinix's sh has no trap: there die and the end of the script do it
 trap 'rm -rf "$tmp"' EXIT 2>/dev/null || :
+die() { echo "$1" >&2; rm -rf "$tmp"; exit 1; }
 
 if [ "$TAG" = "latest" ]; then
   api="https://api.github.com/repos/$REPO/releases/latest"
@@ -59,40 +60,40 @@ else
 fi
 
 echo "→ resolving $TAG release for ${os}-${arch}…"
-fetch "$api" "$tmp/release.json"
+fetch "$api" "$tmp/release.json" || die "cannot download $api"
 json=$(cat "$tmp/release.json")
 url=$(printf '%s' "$json" | grep -o "https://[^\"]*_${os}-${arch}\.tar\.gz" | head -n1)
 sums=$(printf '%s' "$json" | grep -o "https://[^\"]*checksums\.txt" | head -n1)
-[ -n "$url" ] || { echo "no ${os}-${arch} asset in the $TAG release" >&2; exit 1; }
+[ -n "$url" ] || die "no ${os}-${arch} asset in the $TAG release"
 
 # A release can carry more than one build for a platform — the rolling nightly
 # does while a run swaps its assets, and did for days when stale ones were left
 # behind. checksums.txt names the current build, so install that one rather
 # than whichever the API happens to list first.
 if [ -n "$sums" ]; then
-  fetch "$sums" "$tmp/checksums.txt"
-  want=$(sed -n "s/^[0-9a-f]* [ *]\(..*_${os}-${arch}\.tar\.gz\)\$/\1/p" "$tmp/checksums.txt" | head -n1)
-  [ -n "$want" ] || { echo "checksums.txt in the $TAG release lists no ${os}-${arch} build" >&2; exit 1; }
+  fetch "$sums" "$tmp/checksums.txt" || die "cannot download $sums"
+  want=$(sed -n "s/^[0-9a-fA-F]*[ *][ *]*\(..*_${os}-${arch}\.tar\.gz\)\$/\1/p" "$tmp/checksums.txt" | head -n1)
+  [ -n "$want" ] || die "checksums.txt in the $TAG release lists no ${os}-${arch} build"
   url=$(printf '%s' "$json" | grep -o "https://[^\"]*/${want}" | head -n1)
-  [ -n "$url" ] || { echo "the $TAG release has no asset $want" >&2; exit 1; }
+  [ -n "$url" ] || die "the $TAG release has no asset $want"
 fi
 file=$(basename "$url")
 
 echo "→ downloading $file"
-fetch "$url" "$tmp/$file"
+fetch "$url" "$tmp/$file" || die "cannot download $url"
 
 if [ -n "$sums" ]; then
-  expected=$(sed -n "s/^\([0-9a-f]*\) [ *]$file\$/\1/p" "$tmp/checksums.txt")
+  expected=$(sed -n "s/^\([0-9a-fA-F]*\)[ *][ *]*$file\$/\1/p" "$tmp/checksums.txt")
   if command -v sha256sum >/dev/null 2>&1; then
     actual=$(sha256sum "$tmp/$file" | cut -d' ' -f1)
   else
     actual=$(shasum -a 256 "$tmp/$file" | cut -d' ' -f1)
   fi
   [ -n "$expected" ] && [ "$expected" = "$actual" ] && echo "→ checksum OK" ||
-    { echo "checksum mismatch for $file" >&2; exit 1; }
+    die "checksum mismatch for $file"
 fi
 
-tar -xzf "$tmp/$file" -C "$tmp"
+tar -xzf "$tmp/$file" -C "$tmp" || die "cannot unpack $file"
 mkdir -p "$(dirname "$DEST")"
 mv "$tmp/ipsupport-code" "$DEST"
 chmod +x "$DEST"

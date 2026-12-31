@@ -14,7 +14,8 @@ unset GOROOT                    # another Go's, perhaps: this one knows its own
 export GO GOTOOLCHAIN=local CGO_ENABLED=0
 version=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
 work=$PWD/dist/.trinix-$arch       # not dist/ipsupport-code-*: no binary of a release
-out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+dir=$(cd "$(dirname "$2")" && pwd)
+out=$dir/$(basename "$2")
 "$GO" mod download
 python3 packaging/trinix/deps.py "$PWD" "$work"
 GOWORK=$work/go.work GOOS=trinix GOARCH=$arch GOFLAGS= "$GO" build -trimpath -buildvcs=false \

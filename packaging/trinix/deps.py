@@ -8,6 +8,7 @@ new files. OUT/go.work uses SRC with replace lines for the copies; build
 with GOWORK=OUT/go.work. A module update that moves one of these files
 stops here, by name, and not in a program that misbehaves.
 """
+import json
 import os
 import re
 import shutil
@@ -99,10 +100,10 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     replaces = []
     for mod, edits in EDITS.items():
-        info = go('list', '-m', '-f', '{{.Version}} {{.Dir}}', mod).split()
-        if len(info) < 2:
+        info = go('list', '-m', '-f', '{{.Version}}\t{{.Dir}}', mod).split('\t')
+        if len(info) < 2 or not info[1]:
             go('mod', 'download', mod)
-            info = go('list', '-m', '-f', '{{.Version}} {{.Dir}}', mod).split()
+            info = go('list', '-m', '-f', '{{.Version}}\t{{.Dir}}', mod).split('\t')
         version, src = info[0], Path(info[1])
         dst = OUT / (mod.replace('/', '_') + '@' + version)
         if dst.exists():
@@ -124,7 +125,7 @@ def main():
                 (dst / e[1]).write_text(body)
         replaces.append((mod, dst))
     gover = go('list', '-m', '-f', '{{.GoVersion}}')
-    work = [f'go {gover}', '', f'use {SRC}', '']
+    work = [f'go {gover}', '', f'use {json.dumps(str(SRC))}', '']
     # relative to go.work: the paths land in the binary's build info, and
     # two trees' builds are to be the same
     work += [f'replace {m} => ./{d.name}' for m, d in replaces]

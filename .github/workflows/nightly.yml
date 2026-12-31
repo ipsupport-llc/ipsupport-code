@@ -49,7 +49,7 @@ jobs:
         run: |
           short=$(git rev-parse --short HEAD)
           want=$(sed -n 's/^PLATFORMS := //p' Makefile | wc -w)
-          have=$(gh release view nightly --json assets -q '.assets[].name' 2>/dev/null | grep -c -- "-${short}_" || true)
+          have=$(gh release view nightly --json assets -q '.assets[].name' 2>/dev/null | grep -- "-${short}_" | sed 's/.*_//' | sort -u | grep -c . || true)   # platforms, not files
           echo "commit $short: $have of $want platform builds already on the nightly release"
           if [ "$have" -ge "$want" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/setup-go@v7

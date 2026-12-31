@@ -16,7 +16,7 @@ build: ## host binary for local testing
 	go build -ldflags "$(LDFLAGS)" -o dist/$(BIN) $(PKG)
 
 release: ## stripped static binaries for every target into dist/
-	@mkdir -p dist
+	@mkdir -p dist && rm -f dist/$(BIN)-*   # none of an earlier build goes into the archives
 	@for p in $(PLATFORMS); do \
 	  set -e; \
 	  os=$${p%/*}; arch=$${p#*/}; ext=$$( [ "$$os" = windows ] && echo .exe || echo ); \
@@ -31,15 +31,15 @@ release: ## stripped static binaries for every target into dist/
 	done
 
 archives: release ## package the release binaries into .tar.gz/.zip + SHA-256 checksums
-	@cd dist && rm -f *.tar.gz *.zip checksums.txt && \
+	@set -e; cd dist; rm -f *.tar.gz *.zip checksums.txt; \
 	for f in $(BIN)-*; do \
 	  oa=$${f#$(BIN)-}; \
 	  case $$f in \
 	    *.exe) oa=$${oa%.exe}; cp "$$f" $(BIN).exe; zip -q "$(BIN)_$(VERSION)_$$oa.zip" $(BIN).exe; rm $(BIN).exe ;; \
 	    *) cp "$$f" $(BIN); tar -czf "$(BIN)_$(VERSION)_$$oa.tar.gz" $(BIN); rm $(BIN) ;; \
 	  esac; \
-	done && \
-	sha256sum $(BIN)_*.tar.gz $(BIN)_*.zip > checksums.txt && \
+	done; \
+	sha256sum $$(ls | grep -E '^$(BIN)_.*\.(tar\.gz|zip)$$') > checksums.txt; \
 	echo "→ archives + checksums.txt in dist/"
 
 test: ## run all tests

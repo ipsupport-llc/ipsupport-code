@@ -98,11 +98,32 @@ type typoGuard struct{ held string }
 // check returns what to tell the user when line is held back, "" when it may go.
 func (g *typoGuard) check(line string) string {
 	near := nearCommand(line)
-	if near == "" || line == g.held {
+	unknown := near == "" && loneUnknownCommand(line)
+	if (near == "" && !unknown) || line == g.held {
 		g.held = ""
 		return ""
 	}
 	g.held = line
 	name, _ := splitCommand(line)
+	if unknown {
+		return name + " isn't a command — /help lists them. Enter it again to send it to the model as it is"
+	}
 	return name + " isn't a command — did you mean " + near + "? Enter it again to send it to the model as it is"
+}
+
+// loneUnknownCommand reports whether line is nothing but a /word of letters
+// that isn't one of ours, like "/continue". Reported: that went to the model
+// as text without a word, and looked accepted — the model just carried on.
+// Only a line of that one word: "/etc is full" or a path is meant as text.
+func loneUnknownCommand(line string) bool {
+	line = strings.TrimSpace(line)
+	if len(line) < 2 || line[0] != '/' || knownCommand(strings.ToLower(line)) {
+		return false
+	}
+	for _, r := range line[1:] {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && r != '-' {
+			return false
+		}
+	}
+	return true
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -218,6 +219,9 @@ func TestGitDiffExcludesSecretFilesFromWholeRepoDiff(t *testing.T) {
 // pathspec expansion re-includes .env's real content in the diff anyway,
 // contradicting the tool's own "excluded" accounting.
 func TestGitDiffWildcardNamedFileDoesNotGlobMatchSecret(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no file named *")
+	}
 	dir := initRepo(t)
 	if err := os.WriteFile(filepath.Join(dir, "*"), []byte("star old\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -371,6 +375,38 @@ func TestGitDiffFromSubdirResolvesRepoRootRelativePaths(t *testing.T) {
 	}
 	if !strings.Contains(r.Content, "v2") {
 		t.Errorf("diff from cwd=sub = %+v, want sub/x's change included, not silently dropped", r)
+	}
+}
+
+// Git warns on stderr, and the tool read the file list from both streams: with
+// core.autocrlf on (Git for Windows' default) every LF file gets "LF will be
+// replaced by CRLF", which became part of the first name, and diff came back
+// empty. The staged-secret check on commit reads the same kind of list.
+func TestGitWarningsStayOutOfFileLists(t *testing.T) {
+	dir := initRepo(t)
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("config", "core.autocrlf", "true")
+	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("v1\n"), 0o644)
+	git("add", "a.txt")
+	git("commit", "-qm", "a")
+	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("v2\n"), 0o644)
+	if out, _ := exec.Command("git", "-C", dir, "diff", "--name-only").CombinedOutput(); !strings.Contains(string(out), "CRLF") {
+		t.Skipf("this git prints no autocrlf warning: %q", out)
+	}
+	tl := gitToolFor(t, dir, yes())
+	if r := tl.Call(context.Background(), "diff", nil); r.IsError || !strings.Contains(r.Content, "+v2") {
+		t.Errorf("diff = %+v, want the change", r)
+	}
+
+	os.WriteFile(filepath.Join(dir, ".env"), []byte("API_KEY=hunter2\n"), 0o644)
+	git("add", "-f", ".env")
+	if r := tl.Call(context.Background(), "commit", map[string]any{"message": "x"}); !r.IsError || !strings.Contains(r.Content, ".env") {
+		t.Errorf("commit with a staged .env = %+v, want it refused", r)
 	}
 }
 
@@ -1091,6 +1127,34 @@ func TestGitRunsThroughItsWrapper(t *testing.T) {
 	}
 	if len(got) == 0 || got[0] != "git" || !strings.Contains(strings.Join(got, " "), "status") {
 		t.Errorf("the wrapper saw %q, want git … status", got)
+	}
+}
+
+// Windows reads more of a local path: a drive after file://, a rooted path on
+// the drive git runs on, and a host part or \\host\share as a network share
+// (file://localhost/C$/x is the whole C: drive). None of them leaves the jail.
+func TestGitWindowsLocalPathsStayInTheJail(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows path forms")
+	}
+	outside, ws := initRepo(t), initRepo(t)
+	tl := gitToolFor(t, ws, yes())
+	ctx := context.Background()
+	vol := filepath.VolumeName(outside)
+	rooted := strings.TrimPrefix(outside, vol)
+	share := vol[:1] + "$" + rooted
+	for _, u := range []string{
+		"file://" + outside, "file://" + filepath.ToSlash(outside), "file:///" + filepath.ToSlash(outside),
+		rooted, filepath.ToSlash(rooted), "file://" + filepath.ToSlash(rooted),
+		"file://localhost/" + filepath.ToSlash(share), `\\localhost\` + share, "//localhost/" + filepath.ToSlash(share),
+	} {
+		if r := tl.Call(ctx, "remote", map[string]any{"name": "x", "url": u}); !r.IsError || !strings.Contains(r.Content, "outside the workspace") {
+			t.Errorf("remote %q accepted: %+v", u, r)
+		}
+	}
+	in := "file:///" + filepath.ToSlash(filepath.Join(ws, "mirror"))
+	if r := tl.Call(ctx, "remote", map[string]any{"name": "in", "url": in}); r.IsError {
+		t.Errorf("remote %q inside the workspace refused: %s", in, r.Content)
 	}
 }
 

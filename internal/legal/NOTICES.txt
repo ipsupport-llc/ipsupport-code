@@ -19,7 +19,7 @@ github.com/charmbracelet/bubbletea v1.3.11             MIT
 github.com/charmbracelet/colorprofile v0.4.1           MIT
 github.com/charmbracelet/glamour v1.0.1                MIT
 github.com/charmbracelet/lipgloss v1.1.1               MIT
-github.com/charmbracelet/x/ansi v0.12.1                MIT
+github.com/charmbracelet/x/ansi v0.12.2                MIT
 github.com/charmbracelet/x/cellbuf v0.0.15             MIT
 github.com/charmbracelet/x/exp/slice v0.0.0-20250327172914-2fdc97757edf MIT
 github.com/charmbracelet/x/term v0.2.2                 MIT
@@ -33,10 +33,10 @@ github.com/gogs/chardet v0.0.0-20211120154057-b7413eaefb8f MIT
 github.com/gorilla/css v1.0.1                          BSD-3-Clause
 github.com/JohannesKaufmann/html-to-markdown v1.6.0    MIT
 github.com/landlock-lsm/go-landlock v0.11.2            MIT
-github.com/lucasb-eyer/go-colorful v1.4.1              MIT
+github.com/lucasb-eyer/go-colorful v1.5.0              MIT
 github.com/mattn/go-isatty v0.0.20                     MIT
 github.com/mattn/go-localereader v0.0.1                MIT
-github.com/mattn/go-runewidth v0.0.27                  MIT
+github.com/mattn/go-runewidth v0.0.34                  MIT
 github.com/microcosm-cc/bluemonday v1.0.27             BSD-3-Clause
 github.com/muesli/ansi v0.0.0-20230316100256-276c6243b2f6 MIT
 github.com/muesli/cancelreader v0.2.2                  MIT
@@ -586,7 +586,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----- github.com/charmbracelet/x/ansi v0.12.1 (MIT) ----
+---- github.com/charmbracelet/x/ansi v0.12.2 (MIT) ----
 
 MIT License
 
@@ -929,7 +929,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----- github.com/lucasb-eyer/go-colorful v1.4.1 (MIT) ----
+---- github.com/lucasb-eyer/go-colorful v1.5.0 (MIT) ----
 
 Copyright (c) 2013 Lucas Beyer
 
@@ -975,7 +975,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----- github.com/mattn/go-runewidth v0.0.27 (MIT) ----
+---- github.com/mattn/go-runewidth v0.0.34 (MIT) ----
 
 The MIT License (MIT)
 

@@ -1144,6 +1144,10 @@ that's about to bite you.
 `run.timeout_seconds` caps how long a shell command may run (default 60s); raise
 it for slow builds/test suites, or let the model pass a larger per-call `timeout`.
 
+`approval_wait_seconds` is how long an approval prompt waits for an answer
+before it counts as a no and the task goes on without that call (default 2m;
+the "approval wait" row in `/config`).
+
 On Windows, `run.shell` picks the shell commands run in: unset uses `pwsh` if
 installed, else Windows PowerShell; or set `pwsh`, `powershell` or `cmd`
 (`ipsupport-code config set run.shell cmd`). Elsewhere it is always `sh`.

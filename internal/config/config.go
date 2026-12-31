@@ -296,6 +296,11 @@ type Config struct {
 	// person even where the policy would run it without asking. Off, the scorer
 	// only logs. No omitempty: false must round-trip.
 	RiskCheck bool `json:"risk_check"`
+	// ApprovalWaitSeconds is how long an approval prompt waits for an answer
+	// before it counts as a no and the task goes on without that call. 0 uses
+	// the built-in 2 minutes. Not run.timeout_seconds, which limits how long a
+	// command may RUN once approved.
+	ApprovalWaitSeconds int `json:"approval_wait_seconds,omitempty"`
 	// SessionBudgetUSD caps estimated spend for one run of the process: once this
 	// session's estimated cost reaches it, new tasks are refused until it's raised.
 	// 0 disables the guard.
@@ -854,6 +859,11 @@ func SaveKnowledgeRetention(days int) error {
 // SaveGoalMaxReturns persists the goal-pursuit return TTL globally.
 func SaveGoalMaxReturns(n int) error {
 	return mergeGlobalKeys(map[string]any{"goal_max_returns": n})
+}
+
+// SaveApprovalWait persists approval_wait_seconds globally (0 = default).
+func SaveApprovalWait(sec int) error {
+	return mergeGlobalKeys(map[string]any{"approval_wait_seconds": sec})
 }
 
 // SaveRiskCheck persists risk_check globally.

@@ -54,6 +54,7 @@ var configRows = []cfgRow{
 	{key: "perm_run"},
 	{key: "risk_check"},
 	{key: "timeout"},
+	{key: "approval_wait"},
 	{key: "budget"},
 	{key: "offline"},
 	{key: "memory"},
@@ -117,6 +118,7 @@ var cfgRowSetting = map[string]string{
 	"compact_threshold": "compact_threshold", "max_steps": "goal_max_steps",
 	"max_history": "max_history", "max_stuck_turns": "max_stuck_turns",
 	"goal_ttl": "goal_max_returns", "goal_nudge": "goal_nudge", "risk_check": "risk_check",
+	"approval_wait":           "approval_wait_seconds",
 	"judge_max_output_tokens": "judge_max_output_tokens", "reflection": "reflect_disabled",
 	"knowledge_retention": "knowledge_retention_days", "agents": "agents",
 	"spawn": "spawn", "subexec": "spawn", "color": "color", "channel": "channel", "name": "name",
@@ -443,7 +445,9 @@ func (m *tuiModel) configRowView(key string) (label, value, hint string) {
 	case "risk_check":
 		return "risk check", onOff(m.app.cfg.RiskCheck), "enter: toggle (ask before a call the risk model flags, even an allowed one)"
 	case "timeout":
-		return "run timeout", runTimeoutLabel(m.app.cfg.Run.TimeoutSeconds), "enter: cycle"
+		return "run timeout", runTimeoutLabel(m.app.cfg.Run.TimeoutSeconds), "enter: cycle (how long a command may run)"
+	case "approval_wait":
+		return "approval wait", approvalWaitLabel(m.app.cfg.ApprovalWaitSeconds), "enter: cycle (how long a prompt waits before it's a no)"
 	case "budget":
 		v := "— none"
 		if m.app.cfg.SessionBudgetUSD > 0 {
@@ -516,7 +520,9 @@ func (m *tuiModel) configRowView(key string) (label, value, hint string) {
 
 // cfgLiveRows are the rows that do something NOW even while a task runs: they
 // only print, so there is nothing to defer and nothing to race.
-var cfgLiveRows = map[string]bool{"judge_criteria": true, "knowledge": true}
+// approval_wait too: it only sets how long the NEXT prompt waits, so a task
+// running is no reason to hold it back until the task ends.
+var cfgLiveRows = map[string]bool{"judge_criteria": true, "knowledge": true, "approval_wait": true}
 
 // handleConfigKey routes a key in the /config panel.
 func (m *tuiModel) handleConfigKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -687,6 +693,12 @@ func (m *tuiModel) activateConfigRow(key string) (tea.Model, tea.Cmd) {
 		m.cfgEdit = &cfgEditor{key: key, f: newTextField(m.app.numberValue(key), false)}
 	case "goal_ttl":
 		m.pushLines(m.app.goalTTL("ttl", []string{"ttl", fmt.Sprint(nextInt(m.app.cfg.GoalMaxReturns, goalTTLCycle))}))
+	case "approval_wait":
+		if err := m.app.setApprovalWait(nextInt(m.app.cfg.ApprovalWaitSeconds, approvalWaitCycle)); err != nil {
+			m.push(cErr.Render("  could not persist: " + err.Error()))
+		} else {
+			m.push(cDim.Render("  approval wait → " + approvalWaitLabel(m.app.cfg.ApprovalWaitSeconds)))
+		}
 	case "risk_check":
 		if err := m.app.setRiskCheck(!m.app.cfg.RiskCheck); err != nil {
 			m.push(cErr.Render("  could not persist: " + err.Error()))
@@ -1342,6 +1354,16 @@ func cost(rows []cfgRow) int {
 		n++
 	}
 	return n
+}
+
+var approvalWaitCycle = []int{60, 120, 300, 600, 1800}
+
+// approvalWaitLabel renders the approval wait for the panel (0 = the built-in 2m).
+func approvalWaitLabel(sec int) string {
+	if sec <= 0 {
+		return "2m (default)"
+	}
+	return (time.Duration(sec) * time.Second).String()
 }
 
 // runTimeoutLabel renders the run timeout for the panel (0 = the built-in 60s).

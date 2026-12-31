@@ -427,8 +427,15 @@ func windowsUnescape(word string) string {
 // -Force, -Filter, -LiteralPath, -Confirm are not: a parameter with an r in
 // its name is not recursion.
 func windowsRecursive(args []string) bool {
+	// Each word split again on blanks: a quote neither shell honors (' in cmd,
+	// `" in PowerShell) made windowsFields fold "' -rf x" into one word, and
+	// the flag inside went unseen (found by review).
+	var words []string
 	for _, a := range args {
-		a = strings.ToLower(windowsUnescape(a))
+		words = append(words, strings.Fields(windowsUnescape(a))...)
+	}
+	for _, a := range words {
+		a = strings.ToLower(a)
 		if name, ok := strings.CutPrefix(a, "--"); ok {
 			name, _, _ = strings.Cut(name, "=")
 			if name != "" && strings.HasPrefix("recursive", name) {

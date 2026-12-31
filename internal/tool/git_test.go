@@ -1154,6 +1154,14 @@ func TestGitBareWordsAndBadEscapesStayInTheJail(t *testing.T) {
 	if r := tl.Call(ctx, "clone", map[string]any{"url": bad, "dir": "c-bad"}); !r.IsError || !strings.Contains(r.Content, "outside the workspace") {
 		t.Errorf("clone %q with a bad escape: %+v", bad, r)
 	}
+	if runtime.GOOS != "windows" {
+		// git decodes before it splits off the host: this is host a, path
+		// /mnt<ws>, though cut at the literal / it looked like <ws> itself.
+		enc := "file://a%2fmnt" + filepath.ToSlash(ws)
+		if r := tl.Call(ctx, "remote", map[string]any{"name": "enc", "url": enc}); !r.IsError || !strings.Contains(r.Content, "outside the workspace") {
+			t.Errorf("remote %q with an encoded host separator: %+v", enc, r)
+		}
+	}
 }
 
 // Windows reads more of a local path: a drive after file://, a rooted path on

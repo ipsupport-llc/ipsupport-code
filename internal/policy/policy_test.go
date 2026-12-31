@@ -667,6 +667,7 @@ func TestWindowsFloor(t *testing.T) {
 		"rm.exe --recursive x", "rm.exe --r x", "rm --rec x", // Git's rm takes GNU prefixes
 		"rm.exe --recursive=true x", "rm.exe -vfr x", "rm.exe -dvfR x", // …=value, and longer clusters
 		`"C:\Program Files\Git\usr\bin\rm.exe" -rf x`, `& "C:\Program Files\Git\usr\bin\rm.exe" -rf x`, // a quoted path with a space
+		`"C:\Program Files\Git\usr\bin\rm.exe" ' -rf x`, "Remove-Item `\" -Recurse x", // a quote the shell doesn't honor
 	} {
 		if got := e.Run(cmd); got != Deny {
 			t.Errorf("Run(%q) = %v, want Deny", cmd, got)

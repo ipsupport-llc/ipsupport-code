@@ -163,6 +163,15 @@ func (g *gitTool) resolveLocalGit(v string) (string, error) {
 	outside := errors.New("a local repository outside the workspace isn't reachable from here: " + v)
 	p := strings.TrimPrefix(v, "file:")
 	if rest, ok := strings.CutPrefix(v, "file://"); ok {
+		// Decoded first, as git does before it finds the host: file://a%2fx/y
+		// is host a, path /x/y. A bad escape fails Go's decoding whole, while
+		// git decodes the good ones around it (%2e%2e/x%zz is ../x%zz to git),
+		// so it is refused.
+		dec, err := url.PathUnescape(rest)
+		if err != nil {
+			return "", outside
+		}
+		rest = dec
 		switch {
 		case windowsPaths:
 			if !strings.HasPrefix(rest, "/") && !driveLetter(rest) {
@@ -171,13 +180,6 @@ func (g *gitTool) resolveLocalGit(v string) (string, error) {
 		case !strings.HasPrefix(rest, "/"): // a host part: git only takes this machine's
 			rest = rest[strings.IndexByte(rest+"/", '/'):]
 		}
-		// A bad escape fails Go's decoding whole, while git decodes the good
-		// ones around it: %2e%2e/x%zz is ../x%zz to git. Refuse it.
-		dec, err := url.PathUnescape(rest)
-		if err != nil {
-			return "", outside
-		}
-		rest = dec
 		if windowsPaths && strings.HasPrefix(rest, "/") && driveLetter(rest[1:]) {
 			rest = rest[1:]
 		}

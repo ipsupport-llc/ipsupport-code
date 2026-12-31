@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -734,15 +735,18 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// meanwhile: if it landed there first it is taken back out, and it goes
 		// in once answered, "run shell" green or red (logAnswer). Reported: the
 		// command showed in the log, the panel and the answer line, three times.
-		// A request taller than the panel can show stays in (or goes to) the
-		// log as well, so none of it is out of reach.
+		// A request taller than the panel can show goes to the log as well,
+		// whole, so none of it is out of reach.
 		m.apCall, m.lateCall = nil, ""
 		tall := m.approvalTooTall(req)
 		m.apHold = req.kind == "run" && !tall
 		switch {
 		case m.apHold:
 			m.takeBackRunCall(req.detail)
-		case tall && req.kind != "run": // a run call is in the log already, or will be
+		case tall:
+			// In full, a run call too: its own entry in the log stops at
+			// maxRunCallLines, and the panel says the whole request is here
+			// (found by review: a long script's tail showed nowhere).
 			head, body := m.approvalLines(req)
 			m.push(head)
 			m.push(body...)
@@ -986,8 +990,16 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // pasteGap is how close behind the previous key an Enter must come to count
 // as part of a paste. Nobody types a letter and Enter 25ms apart; a pasted
-// burst arrives in well under 1ms per key. A var so tests can set it.
-var pasteGap = 25 * time.Millisecond
+// burst arrives in well under 1ms per key. Windows only: other terminals send
+// a bracketed paste, one key carrying every line, and a quick Enter there is
+// the user's own (Tab to take a suggestion, then Enter; found by review). A
+// var so tests can set it.
+var pasteGap = func() time.Duration {
+	if runtime.GOOS == "windows" {
+		return 25 * time.Millisecond
+	}
+	return 0
+}()
 
 // pasteBurst reports whether k is an Enter inside a paste, which should then
 // be a newline in the input, not "send". Reported: on Windows Terminal a
@@ -4159,24 +4171,41 @@ func (m *tuiModel) routeCall(e uiEvent) bool {
 	return true
 }
 
-// routeResult draws the result of the newest tracked call still waiting for
-// one, and reports whether e was it. A task runs its calls one at a time, so
-// that is the call it belongs to. The call's "run shell" / "web fetch" turns
-// green or red; the output itself is not colored.
+// routeResult draws the result of the tracked call it belongs to, and reports
+// whether e was one. Calls that change nothing run side by side (two web
+// fetches in one turn), so a result is paired by its call's id, not taken to
+// be the newest call's (found by review: the first fetch's page went under
+// the second's URL). The call's "run shell" / "web fetch" turns green or red;
+// the output itself is not colored.
 func (m *tuiModel) routeResult(e uiEvent) bool {
 	if e.kind != "observation" || len(m.runCalls) == 0 {
 		return false
 	}
-	c := m.runCalls[len(m.runCalls)-1]
+	id, _ := e.fields["call_id"].(string)
+	var c *callRef
+	for i := len(m.runCalls) - 1; i >= 0 && c == nil; i-- {
+		if cid, _ := m.runCalls[i].e.fields["call_id"].(string); cid == id {
+			c = m.runCalls[i]
+		}
+	}
+	if id == "" || c == nil { // no id to pair by: the newest call, as a task runs them
+		c = m.runCalls[len(m.runCalls)-1]
+	}
 	tool, _ := e.fields["tool"].(string)
 	ct, _ := c.e.fields["tool"].(string)
 	if c.obs != nil || tool != ct {
 		return false
 	}
 	c.obs = &e
-	m.redrawCall(c, true)
+	latest := c == m.runCalls[len(m.runCalls)-1]
+	m.redrawCall(c, latest)
+	if !latest && len(c.rows) > 0 {
+		// Another call came in after it: say whose output this is, or it
+		// reads as the output of the call just above.
+		m.push(cDim.Render(fitWidth("  ↳ "+strings.TrimSpace(ansi.Strip(c.rows[0])), m.width)))
+	}
 	content, _ := e.fields["content"].(string)
-	c.outStart, c.out = len(m.history), resultLines(e, content, true)
+	c.outStart, c.out = len(m.history), resultLines(e, content, latest)
 	m.push(c.out...)
 	return true
 }
@@ -4363,11 +4392,13 @@ func (m *tuiModel) logAnswer(req approvalReq, ok bool, note string) {
 }
 
 // focusApproval moves the keys to the pending prompt (↑): the input greys
-// out and the request in the panel lights up.
+// out and the request in the panel lights up. No is selected: ↑ is also the
+// key for the previous message, and an approval that landed just before it
+// would otherwise be one Enter from yes, unseen (found by review).
 func (m *tuiModel) focusApproval() {
 	m.preApprove = m.state
 	m.state = stApprove
-	m.approveChoice = true
+	m.approveChoice = false
 }
 
 // unfocusApproval goes back to typing without answering (↓ or esc).

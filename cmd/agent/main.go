@@ -2311,10 +2311,12 @@ func (a *app) setApprovalWait(sec int) error {
 }
 
 // applyApprovalWait sets approvalTimeout from approval_wait_seconds. 0 leaves
-// whatever is set (the built-in 2m, or a test's own value).
+// whatever is set (the built-in 2m, or a test's own value). At most a day: a
+// larger number of seconds overflowed into a negative wait, which denied every
+// prompt at once.
 func applyApprovalWait(sec int) {
 	if sec > 0 {
-		approvalTimeout = time.Duration(sec) * time.Second
+		approvalTimeout = time.Duration(min(sec, 24*60*60)) * time.Second
 	}
 }
 

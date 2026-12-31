@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -272,5 +273,57 @@ func TestApprovalLinesShowControls(t *testing.T) {
 	}
 	if !strings.Contains(got, `\x1b`) {
 		t.Errorf("escape not spelled out: %q", got)
+	}
+}
+
+// A request too tall for the panel is cut there with "the whole request is in
+// the log above" — so the log must have all of it. A run call's own entry
+// stops at maxRunCallLines; a script longer than that showed its tail nowhere.
+func TestATallRunApprovalIsWholeInTheLog(t *testing.T) {
+	m := newTestTUI(t) // 120×30: the panel holds 18 lines
+	m.state = stRunning
+	var lines []string
+	for i := 1; i <= maxRunCallLines+20; i++ {
+		lines = append(lines, fmt.Sprintf("echo step-%03d", i))
+	}
+	script := strings.Join(lines, "\n")
+	m.Update(eventMsg{kind: "tool_call", fields: map[string]any{"tool": "run", "action": "shell", "params": map[string]any{"command": script}}})
+	m.Update(approvalMsg{kind: "run", detail: script, reply: make(chan bool, 1)})
+	last := fmt.Sprintf("step-%03d", maxRunCallLines+20)
+	if countIn(m.history, last) == 0 {
+		t.Errorf("the last line %q of a tall request is not in the log", last)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "the whole request is in the log above") {
+		t.Error("the panel did not cut the request; make it taller than the panel")
+	}
+}
+
+// Calls that change nothing run side by side, so a result can come in after
+// the next call: two web fetches in one turn, the first answering last. Each
+// result goes with its own call, paired by id — not with the newest call.
+func TestParallelResultsGoWithTheirOwnCalls(t *testing.T) {
+	m := newTestTUI(t)
+	m.state = stRunning
+	fetch := func(id, url string) eventMsg {
+		return eventMsg{kind: "tool_call", fields: map[string]any{"call_id": id, "tool": "web", "action": "fetch", "params": map[string]any{"url": url}}}
+	}
+	result := func(id, content string, isErr bool) eventMsg {
+		return eventMsg{kind: "observation", fields: map[string]any{"call_id": id, "tool": "web", "action": "fetch", "is_error": isErr, "content": content}}
+	}
+	m.Update(fetch("c1", "https://a.example"))
+	m.Update(fetch("c2", "https://b.example"))
+	m.Update(result("c1", "page A", false))
+	m.Update(result("c2", "not found", true))
+	if len(m.runCalls) != 2 || m.runCalls[0].obs == nil || m.runCalls[1].obs == nil {
+		t.Fatal("a result was not paired with a call")
+	}
+	if got, _ := m.runCalls[0].obs.fields["content"].(string); got != "page A" {
+		t.Errorf("a.example got %q, want its own page", got)
+	}
+	if got, _ := m.runCalls[1].obs.fields["content"].(string); got != "not found" {
+		t.Errorf("b.example got %q, want its own result", got)
+	}
+	if countIn(m.history, "↳") != 1 {
+		t.Error("the late result of the first call is not labelled with its call")
 	}
 }

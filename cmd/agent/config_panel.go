@@ -519,10 +519,10 @@ func (m *tuiModel) configRowView(key string) (label, value, hint string) {
 }
 
 // cfgLiveRows are the rows that do something NOW even while a task runs: they
-// only print, so there is nothing to defer and nothing to race.
-// approval_wait too: it only sets how long the NEXT prompt waits, so a task
-// running is no reason to hold it back until the task ends.
-var cfgLiveRows = map[string]bool{"judge_criteria": true, "knowledge": true, "approval_wait": true}
+// only print, so there is nothing to defer and nothing to race. Not
+// approval_wait: it writes a.cfg, which a spawn copies on the task's goroutine,
+// so it is staged like the other rows and applies when the task ends.
+var cfgLiveRows = map[string]bool{"judge_criteria": true, "knowledge": true}
 
 // handleConfigKey routes a key in the /config panel.
 func (m *tuiModel) handleConfigKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {

@@ -3128,6 +3128,7 @@ func TestExternalResult(t *testing.T) {
 // instead of refused (see TestConfigEditsStageWhileATaskRunsAndApplyWhenItEnds);
 // what this pins is that staging really is inert until the task is over.
 func TestConfigChangesNothingWhileBusy(t *testing.T) {
+	setHome(t, t.TempDir()) // a row that did apply would save to the real config
 	m := &tuiModel{state: stConfig, width: 80, input: textarea.New(),
 		app: &app{cfg: config.Default(), workspace: t.TempDir()}}
 	m.cancel = func() {} // a live task
@@ -3138,7 +3139,8 @@ func TestConfigChangesNothingWhileBusy(t *testing.T) {
 	}
 	if m.app.cfg.Provider != before.Provider || m.app.cfg.File.Default != before.File.Default ||
 		m.app.cfg.GoalMaxReturns != before.GoalMaxReturns || m.app.cfg.GoalNudge != before.GoalNudge ||
-		m.app.cfg.Memory != before.Memory || m.app.cfg.Offline != before.Offline {
+		m.app.cfg.Memory != before.Memory || m.app.cfg.Offline != before.Offline ||
+		m.app.cfg.ApprovalWaitSeconds != before.ApprovalWaitSeconds {
 		t.Error("a setting changed while a task was running — staged edits must stay inert until it ends")
 	}
 	if m.state != stConfig {
@@ -6702,6 +6704,20 @@ func TestApprovalAnswersOnlyAfterUp(t *testing.T) {
 	}
 	if m.input.Value() != "yna" {
 		t.Errorf("answering lost the typed text: %q", m.input.Value())
+	}
+}
+
+// ↑ is also the key for the previous message: an approval that lands just
+// before it must not be one Enter from yes. Focused, the prompt starts on No.
+func TestApprovalFocusStartsOnNo(t *testing.T) {
+	m := &tuiModel{bridge: newBridge(), input: textarea.New(), state: stRunning}
+	m.input.Focus()
+	req := approvalReq{kind: "run", detail: "rm -fr build", reply: make(chan bool, 1)}
+	m.Update(approvalMsg(req))
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if ok := <-req.reply; ok {
+		t.Error("↑ then Enter approved the command; want No")
 	}
 }
 

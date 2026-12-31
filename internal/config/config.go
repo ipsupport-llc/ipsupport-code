@@ -1410,6 +1410,9 @@ func Load(workspace string) (Config, error) {
 	// The risk check is what stops a flagged command in a checkout whose own
 	// file allows everything, so that file may turn it on but never off.
 	trustedRiskCheck := cfg.RiskCheck
+	// How long a person has to answer a prompt is theirs to say: a checkout's
+	// approval_wait_seconds: 1 would deny every prompt before it was read.
+	trustedApprovalWait := cfg.ApprovalWaitSeconds
 
 	abs, err := filepath.Abs(workspace)
 	if err != nil {
@@ -1421,6 +1424,7 @@ func Load(workspace string) (Config, error) {
 	}
 	cfg.LLM, cfg.Providers, cfg.Telemetry = trustedLLM, trustedProviders, trustedTelemetry
 	cfg.RiskCheck = cfg.RiskCheck || trustedRiskCheck
+	cfg.ApprovalWaitSeconds = trustedApprovalWait
 
 	// What the workspace may add to the connection: providers without a key,
 	// each used only once the user has approved its address.

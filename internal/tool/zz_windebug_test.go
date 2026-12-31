@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,32 +15,37 @@ func TestZZWinDebugGitDiff(t *testing.T) {
 		t.Skip()
 	}
 	dir := initRepo(t)
-	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
+	os.Mkdir(filepath.Join(dir, "sub"), 0o755)
 	f := filepath.Join(dir, "sub", "x")
 	os.WriteFile(f, []byte("v1\n"), 0o644)
-	g := func(args ...string) string {
+	g := func(cwd string, args ...string) string {
 		c := exec.Command("git", append([]string{"-c", "core.fsmonitor="}, args...)...)
-		c.Dir = filepath.Join(dir, "sub")
+		c.Dir = cwd
 		out, err := c.CombinedOutput()
-		return strings.Join(args, " ") + " => " + strings.ReplaceAll(string(out), "\x00", "<NUL>") + " err=" + func() string {
-			if err != nil {
-				return err.Error()
-			}
-			return "nil"
-		}()
+		e := "nil"
+		if err != nil {
+			e = err.Error()
+		}
+		return "[" + filepath.Base(cwd) + "] " + strings.Join(args, " ") + " => " + strings.ReplaceAll(string(out), "\x00", "<NUL>") + " err=" + e
 	}
+	sub := filepath.Join(dir, "sub")
 	var log []string
-	log = append(log, g("add", "sub/x"), g("commit", "-q", "-m", "a"))
+	log = append(log, g(dir, "add", "sub/x"), g(dir, "commit", "-q", "-m", "a"))
 	os.WriteFile(f, []byte("v2\n"), 0o644)
-	log = append(log, g("diff", "--no-textconv", "--no-ext-diff", "--name-only", "-z"))
-	root := g("rev-parse", "--show-toplevel")
-	log = append(log, root)
-	abs := filepath.Join(strings.TrimSpace(strings.SplitN(strings.SplitN(root, "=> ", 2)[1], " err=", 2)[0]), "sub/x")
-	log = append(log, "abs="+abs, "dir="+dir)
-	log = append(log, g("diff", "--no-textconv", "--no-ext-diff", "--", ":(literal)"+abs))
-	log = append(log, g("diff", "--no-textconv", "--no-ext-diff", "--", abs))
-	log = append(log, g("diff", "--no-textconv", "--no-ext-diff", "--", ":(literal)"+filepath.ToSlash(abs)))
-	log = append(log, g("diff", "--no-textconv", "--no-ext-diff", "--", ":(literal)"+filepath.Join(dir, "sub", "x")))
-	log = append(log, g("config", "--show-origin", "-l"))
+	log = append(log,
+		g(dir, "status", "--porcelain"),
+		g(dir, "diff", "--stat"),
+		g(dir, "diff", "--no-textconv", "--no-ext-diff", "--name-only", "-z"),
+		g(sub, "diff", "--no-textconv", "--no-ext-diff", "--name-only", "-z"),
+		g(sub, "-c", "core.fscache=false", "diff", "--name-only", "-z"),
+		g(dir, "ls-files", "-s", "--debug"),
+	)
+	tl := gitToolFor(t, dir, yes())
+	r := tl.Call(context.Background(), "diff", nil)
+	log = append(log, "TOOL(root): "+r.Content)
+	log = append(log, g(dir, "diff", "--no-textconv", "--no-ext-diff", "--", ":(literal)"+filepath.Join(dir, "sub", "x")))
+	log = append(log, g(dir, "diff", "--no-textconv", "--no-ext-diff", "--", ":(literal)"+filepath.ToSlash(filepath.Join(dir, "sub", "x"))))
+	log = append(log, g(dir, "diff", "--no-textconv", "--no-ext-diff", "--", filepath.Join(dir, "sub", "x")))
+	log = append(log, g(dir, "diff", "--no-textconv", "--no-ext-diff", "--", ":(literal)sub/x"))
 	t.Errorf("DEBUG\n%s", strings.Join(log, "\n"))
 }

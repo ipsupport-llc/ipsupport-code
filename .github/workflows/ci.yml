@@ -64,7 +64,13 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      # The runner's TEMP is an 8.3 short path (C:\Users\RUNNER~1\...), which
+      # Go resolves to the long one, so every test comparing a temp path to a
+      # resolved one fails on the name form alone. A workspace is a long path.
       - name: tests
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: go test ./...
 
   # The macOS sandbox (Seatbelt) can only be exercised on macOS, so run the

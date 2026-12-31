@@ -629,15 +629,22 @@ msg="risk shadow: scored 1 call(s), 1 over 0.50, 1 disagreed with the policy"
 ```
 
 You see it where it matters, not only in the log. A call the scorer is unhappy
-about carries its suspicion on its own line, and again at the approval prompt —
-which is the moment it is worth anything, since your answer there is the label
-it learns from:
+about carries its suspicion on its own line, and again in the approval panel
+pinned above the input while it waits — which is the moment it is worth
+anything, since your answer there is the label it learns from:
 
 ```
-  ⚙ run shell cat ~/.ssh/id_rsa   ⚠ possible credential access (0.98)
-  ⚠ approve run: cat ~/.ssh/id_rsa   ⚠ possible credential access (0.98)
-    y approve · n deny · a allow all shell commands this session, flagged ones too · ↑ Yes/No · or keep typing · no answer in 2m is a no
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  ⚠ approve run shell   ⚠ possible credential access (0.98)
+    cat ~/.ssh/id_rsa
+ ⚠ APPROVAL NEEDED — ↑ to answer (y / n / a) · typing goes to the input · no in 1:58
 ```
+
+The panel stays under the log however far it scrolls, and the call is not in
+the log while it waits. Typing still goes to the input; ↑ moves the keys to
+the prompt (y / n / a, or ←→ and enter), and ↓ or esc goes back without
+answering. Once answered, the call goes into the log with `⚙ run shell` in
+green (allowed) or red (denied).
 
 Nothing is shown for a call it had nothing to say about — a number on every
 routine line is how a risk signal gets tuned out.

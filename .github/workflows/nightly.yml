@@ -61,9 +61,10 @@ jobs:
           want=$(sed -n 's/^PLATFORMS := //p' Makefile | tr ' ' '\n' | grep -c '^[a-z]*/' | tr -d ' ')
           want=$((want - $(grep '^PLATFORMS := ' Makefile | tr ' ' '\n' | grep -c '^trinix/')))
           have=$(gh release view nightly --json assets -q '.assets[].name' 2>/dev/null | grep -- "-${short}_" | grep -v -- '_trinix-' | sed 's/.*_//' | sort -u | grep -c . || true)   # platforms, not files
-          # Without checksums.txt (an upload cut short after --clobber took the
-          # old one away) nothing installs: not complete.
-          gh release view nightly --json assets -q '.assets[].name' 2>/dev/null | grep -qx checksums.txt || have=0
+          # checksums.txt last: an upload cut short leaves none, or the last
+          # build's, and either way nothing of this one installs. Complete only
+          # when it names this commit's builds.
+          gh release download nightly -p checksums.txt -O - 2>/dev/null | grep -q -- "-${short}_" || have=0
           echo "commit $short: $have of $want platform builds already on the nightly release"
           if [ "$have" -ge "$want" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
       - name: version
@@ -119,6 +120,7 @@ jobs:
       # binary built here. A download that fails leaves trinix out, not the
       # release.
       - name: trinix's binaries
+        id: trinix
         if: needs.trinix.result == 'success'
         continue-on-error: true
         uses: actions/download-artifact@v8
@@ -126,10 +128,12 @@ jobs:
           name: trinix
           path: ${{ runner.temp }}/trinix
       - name: package archives
+        env:
+          TRINIX_OK: ${{ steps.trinix.outcome == 'success' }} # a download cut short leaves half a binary
         run: |
           for a in amd64 riscv64; do
             f="$RUNNER_TEMP/trinix/ipsupport-code-trinix-$a"
-            if [ -f "$f" ] && [ ! -L "$f" ]; then
+            if [ "$TRINIX_OK" = true ] && [ -f "$f" ] && [ ! -L "$f" ]; then
               cp "$f" dist/ && chmod +x "dist/ipsupport-code-trinix-$a" # an artifact keeps no file modes
             else
               echo "::warning::no trinix-$a binary: published without it"

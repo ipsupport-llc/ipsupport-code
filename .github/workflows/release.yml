@@ -59,6 +59,7 @@ jobs:
       # binary built here. A download that fails leaves trinix out, not the
       # release.
       - name: trinix's binaries
+        id: trinix
         if: needs.trinix.result == 'success'
         continue-on-error: true
         uses: actions/download-artifact@v8
@@ -66,10 +67,12 @@ jobs:
           name: trinix
           path: ${{ runner.temp }}/trinix
       - name: package archives
+        env:
+          TRINIX_OK: ${{ steps.trinix.outcome == 'success' }} # a download cut short leaves half a binary
         run: |
           for a in amd64 riscv64; do
             f="$RUNNER_TEMP/trinix/ipsupport-code-trinix-$a"
-            if [ -f "$f" ] && [ ! -L "$f" ]; then
+            if [ "$TRINIX_OK" = true ] && [ -f "$f" ] && [ ! -L "$f" ]; then
               cp "$f" dist/ && chmod +x "dist/ipsupport-code-trinix-$a" # an artifact keeps no file modes
             else
               echo "::warning::no trinix-$a binary: published without it"
@@ -84,6 +87,12 @@ jobs:
         run: |
           if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
             gh release upload "${{ github.ref_name }}" dist/*.tar.gz dist/*.zip dist/checksums.txt --clobber
+            # What this run didn't build (trinix, failed this time) goes: the
+            # new checksums.txt doesn't name it.
+            keep=$(cd dist && ls *.tar.gz *.zip checksums.txt)
+            for a in $(gh release view "${{ github.ref_name }}" --json assets -q '.assets[].name'); do
+              printf '%s\n' "$keep" | grep -qxF "$a" || gh release delete-asset "${{ github.ref_name }}" "$a" --yes
+            done
           else
             gh release create "${{ github.ref_name }}" \
               dist/*.tar.gz dist/*.zip dist/checksums.txt \

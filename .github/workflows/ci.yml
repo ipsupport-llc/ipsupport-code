@@ -54,6 +54,19 @@ jobs:
       - name: build (darwin/windows cross)
         run: GOOS=darwin GOARCH=arm64 go build ./... && GOOS=windows GOARCH=amd64 go build ./... && GOOS=windows GOARCH=arm64 go build ./...
 
+  # trinix is built by a Go that comes as an image (packaging/trinix): in a
+  # job of its own, so a trinix break shows as itself and not as the tests.
+  trinix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: the Go that builds for trinix
+        run: sh packaging/trinix/fetch-go.sh "$RUNNER_TEMP/trinix-go"
+      - name: build (trinix)
+        run: make release PLATFORMS="trinix/amd64 trinix/riscv64" TRINIX_GO="$RUNNER_TEMP/trinix-go/bin/go"
+
   # The Windows-specific paths (pwsh for run, no symlinks without privilege,
   # CRLF, the console) only show up on Windows, so the tests run there too.
   test-windows:

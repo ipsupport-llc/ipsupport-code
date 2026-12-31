@@ -349,6 +349,7 @@ func TestPackageManagerNamesTheInstaller(t *testing.T) {
 		{`E:\G\apps\ipsupport-code\current\ipsupport-code.exe`, "Scoop", "scoop update -g ipsupport-code"},
 		{"/opt/homebrew/Cellar/ipsupport-code/0.69.2/bin/ipsupport-code", "Homebrew", "brew upgrade ipsupport-code"},
 		{`C:\Users\me\scoop\apps\ipsupport-code\current\ipsupport-code.exe`, "Scoop", "scoop update ipsupport-code"},
+		{"/pkg/store/ipsupport-code/0.80.0-1-68fkfy55/bin/ipsupport-code", "pkg", "pkg update && pkg upgrade ipsupport-code"},
 		{"/home/me/.local/bin/ipsupport-code", "", ""},
 	} {
 		if by, cmd := packageManagerFor(c.exe); by != c.by || cmd != c.cmd {

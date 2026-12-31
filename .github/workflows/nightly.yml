@@ -27,20 +27,30 @@ permissions:
   contents: write
 
 jobs:
-  nightly:
+  # What this run builds, decided once: whether to build at all, and the
+  # version every job stamps (two jobs reading the clock could straddle
+  # midnight).
+  plan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      skip: ${{ steps.same.outputs.skip }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          persist-credentials: false
       # The cron is a backstop for a push that failed to publish, not a reason
       # to ship. Rebuilding an unchanged main under a new date made every
       # nightly client "update" to the same code once a day (reported live:
       # nightly-20260929-b47baf7 -> nightly-20261001-b47baf7). So a scheduled
       # run stops here when the release already carries a complete build of
       # this commit — one archive per platform. A partial publish (a run cut
-      # short mid-upload) is not complete, and still gets redone. Pushes and
-      # manual dispatches always build.
+      # short mid-upload) is not complete, and still gets redone. trinix is not
+      # counted: a run without it publishes the rest, and a trinix that keeps
+      # failing must not bring the daily rebuild back. Pushes and manual
+      # dispatches always build.
       - name: skip if this commit is already published
         id: same
         if: github.event_name == 'schedule'
@@ -48,27 +58,101 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           short=$(git rev-parse --short HEAD)
-          want=$(sed -n 's/^PLATFORMS := //p' Makefile | wc -w)
-          have=$(gh release view nightly --json assets -q '.assets[].name' 2>/dev/null | grep -c -- "-${short}_" || true)
+          want=$(sed -n 's/^PLATFORMS := //p' Makefile | tr ' ' '\n' | grep -c '^[a-z]*/' | tr -d ' ')
+          want=$((want - $(grep '^PLATFORMS := ' Makefile | tr ' ' '\n' | grep -c '^trinix/')))
+          have=$(gh release view nightly --json assets -q '.assets[].name' 2>/dev/null | grep -- "-${short}_" | grep -v -- '_trinix-' | sed 's/.*_//' | sort -u | grep -c . || true)   # platforms, not files
+          # checksums.txt last: an upload cut short leaves none, or the last
+          # build's, and either way nothing of this one installs. Complete only
+          # when it names this commit's builds.
+          gh release download nightly -p checksums.txt -O - 2>/dev/null | grep -q -- "-${short}_" || have=0
           echo "commit $short: $have of $want platform builds already on the nightly release"
           if [ "$have" -ge "$want" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
+      - name: version
+        id: version
+        run: echo "version=nightly-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+  # trinix's binaries are built by a Go that comes as an image
+  # (packaging/trinix/fetch-go.sh), so in a job of their own: it can read the
+  # repo and nothing else, the release token and the other platforms' binaries
+  # are out of its reach, and a trinix failure leaves the nightly to go out
+  # without trinix rather than not at all.
+  trinix:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: the Go that builds for trinix
+        run: sh packaging/trinix/fetch-go.sh "$RUNNER_TEMP/trinix-go"
+      - name: build
+        run: make release PLATFORMS="trinix/amd64 trinix/riscv64" TRINIX_GO="$RUNNER_TEMP/trinix-go/bin/go" VERSION="${{ needs.plan.outputs.version }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trinix
+          path: dist/ipsupport-code-trinix-*
+          if-no-files-found: error
+
+  nightly:
+    needs: [plan, trinix]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.skip != 'true' }} # with trinix or without it
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # No Go cache here: the trinix job runs the image's Go on the same
+      # cache scope, and what it saved would be restored into this build.
       - uses: actions/setup-go@v7
-        if: steps.same.outputs.skip != 'true'
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       - name: tests (race)
-        if: steps.same.outputs.skip != 'true'
         run: make race
-      - name: build & package archives
-        if: steps.same.outputs.skip != 'true'
-        run: make archives VERSION="nightly-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)"
+      - name: build
+        run: make release VERSION="${{ needs.plan.outputs.version }}"
+      # Into a folder of its own, and only the two names expected taken from
+      # it: the job that made it ran the image's Go, and anything else it
+      # might hold (an ipsupport-code-windows-amd64.exe) must not replace a
+      # binary built here. A download that fails leaves trinix out, not the
+      # release.
+      - name: trinix's binaries
+        id: trinix
+        if: needs.trinix.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: trinix
+          path: ${{ runner.temp }}/trinix
+      - name: package archives
+        env:
+          TRINIX_OK: ${{ steps.trinix.outcome == 'success' }} # a download cut short leaves half a binary
+        run: |
+          for a in amd64 riscv64; do
+            f="$RUNNER_TEMP/trinix/ipsupport-code-trinix-$a"
+            if [ "$TRINIX_OK" = true ] && [ -f "$f" ] && [ ! -L "$f" ]; then
+              cp "$f" dist/ && chmod +x "dist/ipsupport-code-trinix-$a" # an artifact keeps no file modes
+            else
+              echo "::warning::no trinix-$a binary: published without it"
+            fi
+          done
+          make package VERSION="${{ needs.plan.outputs.version }}"
       - name: publish rolling nightly
-        if: steps.same.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Only the newest main is published: a re-run of an older run (its
+          # trinix job retried) would move the tag back and delete the newer
+          # build's files.
+          git fetch --quiet origin main
+          if [ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]; then
+            echo "main has moved on from $GITHUB_SHA; its own run publishes"
+            exit 0
+          fi
           NOTES="Automated build from main — commit $(git rev-parse --short HEAD), $(date -u +%Y-%m-%d). Pre-release; not a stable version."
 
           # Move the rolling tag to this commit.

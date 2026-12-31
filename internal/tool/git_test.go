@@ -1147,15 +1147,25 @@ func TestGitWindowsLocalPathsStayInTheJail(t *testing.T) {
 		"file://" + outside, "file://" + filepath.ToSlash(outside), "file:///" + filepath.ToSlash(outside),
 		rooted, filepath.ToSlash(rooted), "file://" + filepath.ToSlash(rooted),
 		"file://localhost/" + filepath.ToSlash(share), `\\localhost\` + share, "//localhost/" + filepath.ToSlash(share),
+		otherDrive(vol) + "repo", // drive-relative on another drive: wherever that drive was last
 	} {
 		if r := tl.Call(ctx, "remote", map[string]any{"name": "x", "url": u}); !r.IsError || !strings.Contains(r.Content, "outside the workspace") {
 			t.Errorf("remote %q accepted: %+v", u, r)
 		}
 	}
-	in := "file:///" + filepath.ToSlash(filepath.Join(ws, "mirror"))
-	if r := tl.Call(ctx, "remote", map[string]any{"name": "in", "url": in}); r.IsError {
-		t.Errorf("remote %q inside the workspace refused: %s", in, r.Content)
+	for i, in := range []string{"file:///" + filepath.ToSlash(filepath.Join(ws, "mirror")), filepath.VolumeName(ws) + "mirror"} {
+		if r := tl.Call(ctx, "remote", map[string]any{"name": fmt.Sprint("in", i), "url": in}); r.IsError {
+			t.Errorf("remote %q inside the workspace refused: %s", in, r.Content)
+		}
 	}
+}
+
+// otherDrive is a drive letter that isn't vol's.
+func otherDrive(vol string) string {
+	if strings.EqualFold(vol, "Z:") {
+		return "Y:"
+	}
+	return "Z:"
 }
 
 // A remote's path is read the way git reads it, and a bare word is a path too

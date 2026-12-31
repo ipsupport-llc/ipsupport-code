@@ -120,6 +120,8 @@ func localGitPath(v string) bool {
 	switch {
 	case strings.HasPrefix(v, "file:"):
 		return true
+	case windowsPaths && driveLetter(v): // C:x is a path there, not host C
+		return true
 	case strings.Contains(v, "://"):
 		return false
 	case strings.HasPrefix(v, "/"), strings.HasPrefix(v, "."), strings.HasPrefix(v, "~"), filepath.IsAbs(v):
@@ -151,8 +153,9 @@ func (g *gitTool) checkLocalGitPath(v string) error {
 // argument, or the jail's error. A file:// URL is read the way git reads it:
 // file://localhost/x is /x, and %2e%2e is "..". Windows reads more of it:
 // file://C:\x and file:///C:/x are C:\x, \x is the root of the drive git runs
-// on, and a host part is a network share (git opened file://localhost/C$/x as
-// \\localhost\C$\x), which no jail can hold.
+// on, C:x is x in the current directory of drive C:, and a host part is a
+// network share (git opened file://localhost/C$/x as \\localhost\C$\x),
+// which no jail can hold.
 func (g *gitTool) resolveLocalGit(v string) (string, error) {
 	outside := errors.New("a local repository outside the workspace isn't reachable from here: " + v)
 	p := strings.TrimPrefix(v, "file:")
@@ -173,12 +176,19 @@ func (g *gitTool) resolveLocalGit(v string) (string, error) {
 		}
 		p = rest
 	}
-	if windowsPaths && strings.ContainsAny(p[:min(len(p), 1)], `/\`) && filepath.VolumeName(p) == "" {
+	if windowsPaths && (strings.ContainsAny(p[:min(len(p), 1)], `/\`) && filepath.VolumeName(p) == "" || driveLetter(p) && !filepath.IsAbs(p)) {
 		wd, err := g.pol.Resolve(".")
 		if err != nil {
 			return "", err
 		}
-		p = filepath.VolumeName(wd) + p
+		switch {
+		case !driveLetter(p): // \x: the root of the drive git runs on
+			p = filepath.VolumeName(wd) + p
+		case strings.EqualFold(p[:2], filepath.VolumeName(wd)): // C:x on git's own drive: from where it runs
+			p = filepath.Join(wd, p[2:])
+		default: // C:x on another drive: from wherever that drive was last
+			return "", outside
+		}
 	}
 	abs, err := g.pol.Resolve(p)
 	if err != nil {

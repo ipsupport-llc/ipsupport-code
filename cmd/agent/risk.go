@@ -120,6 +120,12 @@ func (a *app) riskGate(pol *policy.Engine) func(ctx context.Context, tool, actio
 		switch name {
 		case "run":
 			detail = tool.Str(params, "command") // read as the tool reads it: a number is a path too
+			// Where it runs, as the run tool's own prompt says it: rm notes.txt
+			// in sub deletes sub/notes.txt (found by review: this prompt left
+			// the directory out).
+			if cwd := tool.Str(params, "cwd"); cwd != "" && cwd != "." {
+				detail += "\n  in: " + cwd
+			}
 		case "file":
 			kind = action
 			detail = tool.Str(params, "path")

@@ -349,9 +349,10 @@ func TestALateRunCallStillGetsItsResult(t *testing.T) {
 	}
 }
 
-// A request that fits the panel on arrival but is cut because the input grew
-// is not in the log, and the panel must not say it is.
-func TestACutRequestNotInTheLogSaysSo(t *testing.T) {
+// A request that fits the panel on arrival but is cut once the input grows
+// goes to the log whole on the next message, so what y answers can always be
+// read; and back in after ctrl+l clears the log.
+func TestARequestCutLaterGoesToTheLog(t *testing.T) {
 	m := newTestTUI(t) // 120×30
 	m.state = stRunning
 	var lines []string
@@ -360,14 +361,25 @@ func TestACutRequestNotInTheLogSaysSo(t *testing.T) {
 	}
 	m.View() // the input's height as the screen has it
 	m.Update(approvalMsg{kind: "write", detail: strings.Join(lines, "\n"), reply: make(chan bool, 1)})
+	if countIn(m.history, "line-15") != 0 {
+		t.Fatal("the request fit the panel on arrival, yet went to the log")
+	}
 	m.input.SetValue(strings.Repeat("typed\n", 9) + "typed")
 	m.syncInputHeight()
-	screen := ansi.Strip(m.View())
-	if strings.Contains(screen, "the whole request is in the log above") {
-		t.Errorf("the panel says the request is in the log, but it was never logged:\n%s", screen)
+	if !strings.Contains(ansi.Strip(m.View()), "don't fit") {
+		t.Fatal("the request was not cut; make the input taller")
 	}
-	if !strings.Contains(screen, "don't fit") {
-		t.Errorf("the request was not cut; make the input taller:\n%s", screen)
+	m.Update(spinner.TickMsg{})
+	if countIn(m.history, "line-15") == 0 {
+		t.Error("cut by the grown input, the request is not in the log")
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "the whole request is in the log above") {
+		t.Error("logged, the panel does not say so")
+	}
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlL})
+	m.Update(spinner.TickMsg{})
+	if countIn(m.history, "line-15") == 0 {
+		t.Error("after ctrl+l the only whole copy is gone")
 	}
 }
 
@@ -390,5 +402,20 @@ func TestARequestCutBySubAgentRowsIsWholeInTheLog(t *testing.T) {
 	m.Update(approvalMsg{kind: "run", detail: script, reply: make(chan bool, 1)})
 	if countIn(m.history, "part-16") == 0 {
 		t.Errorf("a request the sub-agent rows cut is not in the log:\n%s", ansi.Strip(m.View()))
+	}
+}
+
+// A command sent as a number runs as its text (tool.Str), so the UI takes it
+// as that too: held while its approval waits, and paired with its result.
+func TestANumericCommandIsTrackedAsItsText(t *testing.T) {
+	m := newTestTUI(t)
+	m.state = stRunning
+	m.Update(approvalMsg{kind: "run", detail: "123", reply: make(chan bool, 1)})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m.Update(eventMsg{kind: "tool_call", fields: map[string]any{"call_seq": int64(9), "tool": "run", "action": "shell", "params": map[string]any{"command": float64(123)}}})
+	m.Update(eventMsg{kind: "observation", fields: map[string]any{"call_seq": int64(9), "tool": "run", "action": "shell", "content": "exit 0"}})
+	if n := len(m.runCalls); n != 1 || m.runCalls[0].obs == nil {
+		t.Errorf("a numeric command was not paired with its row (%d rows)", n)
 	}
 }

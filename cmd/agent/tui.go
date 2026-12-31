@@ -631,6 +631,7 @@ var tuiDebugTiming = os.Getenv("IPSUPPORT_DEBUG_TIMING") != ""
 const tuiDebugTimingThreshold = 15 * time.Millisecond
 
 func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	defer m.keepPendingReadable()
 	if tuiDebugTiming {
 		start := time.Now()
 		defer func() {
@@ -1063,6 +1064,7 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// case below (its own "ctrl+r") can step to an older match.
 	case "ctrl+l":
 		m.history = m.history[:0]
+		m.apLogged = false // a pending request logged whole goes back in if the panel still cuts it
 		m.wrappedLog.Reset()
 		if m.ready {
 			m.vp.SetContent("")
@@ -3908,12 +3910,12 @@ func (m *tuiModel) renderDiff(path, diff string) []string {
 	return append([]string{h1, h2}, body...)
 }
 
-// paramStr extracts a string field from a tool-call's params map.
+// paramStr extracts a field from a tool-call's params map as the tool reads
+// it (tool.Str): a command sent as the number 123 runs as "123", so it shows,
+// and pairs with its approval, as that (found by review).
 func paramStr(v any, key string) string {
 	if m, ok := v.(map[string]any); ok {
-		if s, ok := m[key].(string); ok {
-			return s
-		}
+		return tool.Str(m, key)
 	}
 	return ""
 }
@@ -4139,8 +4141,26 @@ func (m *tuiModel) footerRows() int {
 	rows = append(rows, m.thinkingView()...)
 	rows = append(rows, m.steerView()...)
 	rows = append(rows, m.queuedView()...)
-	rows = append(rows, "rule", m.input.View(), "rule", "bottom")
+	top := "rule"
+	if m.app != nil { // the session's name is in it, and may run to more rows
+		top = m.topRule(lipgloss.NewStyle())
+	}
+	rows = append(rows, top, m.input.View(), "rule", "bottom")
 	return lipgloss.Height(strings.Join(rows, "\n"))
+}
+
+// keepPendingReadable puts the pending request in the log whole once the
+// panel would cut it: the input grew, sub-agent rows came up, the window
+// shrank, or ctrl+l cleared the copy. Run after every message (Update), so
+// what y answers can always be read somewhere (found by review).
+func (m *tuiModel) keepPendingReadable() {
+	if m.pending == nil || m.apLogged || !m.approvalTooTall(*m.pending) {
+		return
+	}
+	head, body := m.approvalLines(*m.pending)
+	m.push(head)
+	m.push(body...)
+	m.apLogged = true
 }
 
 // runDetail is what the run tool asks approval with for the call e — its
@@ -4460,7 +4480,7 @@ func (m *tuiModel) approvalLines(req approvalReq) (head string, body []string) {
 		width = 80
 	}
 	const indent = "    "
-	limit := max(width-len(indent), 20)
+	limit := max(width-len(indent), 1) // no wider than the screen: a clipped row loses part of the request
 	for _, l := range strings.Split(strings.TrimRight(req.detail, "\n"), "\n") {
 		for _, w := range strings.Split(ansi.Hardwrap(showControls(tabToSpaces(l)), limit, true), "\n") {
 			body = append(body, indent+w)

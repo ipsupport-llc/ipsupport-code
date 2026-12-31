@@ -1906,9 +1906,14 @@ func TestDeferredModeSwitchWhileRunning(t *testing.T) {
 type countingApprover struct {
 	calls int
 	reply bool
+	last  string // the detail of the last prompt
 }
 
-func (c *countingApprover) Approve(_ context.Context, _, _ string) bool { c.calls++; return c.reply }
+func (c *countingApprover) Approve(_ context.Context, _, detail string) bool {
+	c.calls++
+	c.last = detail
+	return c.reply
+}
 
 // An "allow this kind for the session" grant short-circuits the real prompt for the
 // whole category, leaves other categories asking, and clears on reset.

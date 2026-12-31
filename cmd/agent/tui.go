@@ -4117,10 +4117,30 @@ func (m *tuiModel) panelRoom() int {
 const minLogRows = 3
 
 // approvalTooTall reports whether the request needs more rows than the panel
-// gives it — then its full text goes to the log as well.
+// gives it now — then its full text goes to the log as well. Measured against
+// the footer as it is (sub-agent rows, the input), the way approvalPanel cuts:
+// against the bare screen, a request that sub-agent rows had already cut was
+// held out of the log, and its tail showed nowhere (found by review).
 func (m *tuiModel) approvalTooTall(req approvalReq) bool {
 	_, body := m.approvalLines(req)
-	return len(body) > m.panelRoom()
+	room := m.height - 1 - m.footerRows() - minLogRows
+	return len(body) > max(min(m.panelRoom(), room-2), 1)
+}
+
+// footerRows is how many rows View puts under the log besides the approval
+// panel: the sub-agents, the status line, thinking, /btw asides, the queue,
+// the input with its rules, and the bottom line.
+func (m *tuiModel) footerRows() int {
+	var rows []string
+	if sub := m.renderSubs(); sub != "" {
+		rows = append(rows, fitWidth(sub, m.width))
+	}
+	rows = append(rows, "status")
+	rows = append(rows, m.thinkingView()...)
+	rows = append(rows, m.steerView()...)
+	rows = append(rows, m.queuedView()...)
+	rows = append(rows, "rule", m.input.View(), "rule", "bottom")
+	return lipgloss.Height(strings.Join(rows, "\n"))
 }
 
 // runDetail is what the run tool asks approval with for the call e — its

@@ -20,7 +20,7 @@ func TestATallApprovalPanelScrollsTheLogUp(t *testing.T) {
 		lastLog         string // the log's last row once the panel is up
 	}{
 		{15, 0, "log row 79"}, // fits the panel: held out of the log
-		{15, 8, "log row 79"}, // ...but the input leaves it less room
+		{15, 8, "step14"},     // ...but not the room the input leaves: in the log as well
 		{25, 0, "step24"},     // taller than the panel: in the log as well
 		{25, 8, "step24"},
 	} {

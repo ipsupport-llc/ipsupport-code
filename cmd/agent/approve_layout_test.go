@@ -64,9 +64,12 @@ func TestApprovalFitsTheScreenAndShowsTheWholeCommand(t *testing.T) {
 		// The command, rejoined from the panel's hard-wrapped rows on screen,
 		// is exactly what runs.
 		var body strings.Builder
-		in := false
+		in, panel := false, false
 		for _, s := range plain {
 			switch {
+			case strings.HasPrefix(s, "╌"): // the panel's rule: a copy in the log above doesn't count
+				panel = true
+			case !panel:
 			case strings.Contains(s, "⚠ approve run shell"):
 				in = true
 			case in && strings.HasPrefix(s, "      in: "):
@@ -355,6 +358,7 @@ func TestACutRequestNotInTheLogSaysSo(t *testing.T) {
 	for i := 1; i <= 15; i++ {
 		lines = append(lines, fmt.Sprintf("line-%02d", i))
 	}
+	m.View() // the input's height as the screen has it
 	m.Update(approvalMsg{kind: "write", detail: strings.Join(lines, "\n"), reply: make(chan bool, 1)})
 	m.input.SetValue(strings.Repeat("typed\n", 9) + "typed")
 	m.syncInputHeight()
@@ -364,5 +368,27 @@ func TestACutRequestNotInTheLogSaysSo(t *testing.T) {
 	}
 	if !strings.Contains(screen, "don't fit") {
 		t.Errorf("the request was not cut; make the input taller:\n%s", screen)
+	}
+}
+
+// Sub-agent rows (the model can start them) take footer rows: a request that
+// fits the bare screen's panel but not what they leave goes to the log whole
+// on arrival, not held out of it and cut in the panel.
+func TestARequestCutBySubAgentRowsIsWholeInTheLog(t *testing.T) {
+	m := newTestTUI(t) // 120×30: 18 rows of panel on a bare screen
+	m.state = stRunning
+	for i := 0; i < 6; i++ {
+		m.subs = append(m.subs, &liveSub{id: fmt.Sprint("s", i), label: "helper", activity: "reading", steps: 1})
+	}
+	m.View()
+	var lines []string
+	for i := 1; i <= 16; i++ {
+		lines = append(lines, fmt.Sprintf("echo part-%02d", i))
+	}
+	script := strings.Join(lines, "\n")
+	m.Update(eventMsg{kind: "tool_call", fields: map[string]any{"tool": "run", "action": "shell", "params": map[string]any{"command": script}}})
+	m.Update(approvalMsg{kind: "run", detail: script, reply: make(chan bool, 1)})
+	if countIn(m.history, "part-16") == 0 {
+		t.Errorf("a request the sub-agent rows cut is not in the log:\n%s", ansi.Strip(m.View()))
 	}
 }

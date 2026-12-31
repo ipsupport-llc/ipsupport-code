@@ -3,6 +3,7 @@ package atomicfile
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -17,7 +18,7 @@ func TestWriteCreatesDirSetsPermOverwritesAndLeavesNoTemp(t *testing.T) {
 	if b, err := os.ReadFile(p); err != nil || string(b) != "hello" {
 		t.Fatalf("read = %q, %v", b, err)
 	}
-	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o600 {
+	if fi, _ := os.Stat(p); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 { // Windows has no mode bits, only ACLs
 		t.Errorf("perm = %v, want 0600", fi.Mode().Perm())
 	}
 

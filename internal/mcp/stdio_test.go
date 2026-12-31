@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -78,7 +79,14 @@ func TestStdioRoundTripCancelsBlockedWrite(t *testing.T) {
 // its own. close() must instead kill the whole process group and return
 // promptly (bounded well under the child's 6s sleep).
 func TestDialStdioCloseDoesNotHangOnOrphanedGrandchild(t *testing.T) {
-	tr, err := dialStdio("test", Server{Command: "sh", Args: []string{"-c", "sleep 6 & wait"}})
+	srv := Server{Command: "sh", Args: []string{"-c", "sleep 6 & wait"}}
+	if runtime.GOOS == "windows" {
+		// The same with Windows' own processes, which is what a server runs
+		// as there: a ping started in the background holds the stdout pipe
+		// while the foreground one waits.
+		srv = Server{Command: "cmd", Args: []string{"/c", "start /b ping -n 7 127.0.0.1 & ping -n 7 127.0.0.1"}}
+	}
+	tr, err := dialStdio("test", srv)
 	if err != nil {
 		t.Fatalf("dialStdio: %v", err)
 	}

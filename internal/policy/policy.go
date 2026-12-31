@@ -296,7 +296,7 @@ func looksLikeArgValue(s string) bool {
 // ask-default is the real backstop when allow-globs aren't set.
 func dangerousSegment(seg string) bool {
 	if windowsShell { // PowerShell and cmd quote and escape differently (` is an escape there)
-		return dangerousArgv(strings.Fields(seg), 0)
+		return dangerousArgv(windowsFields(seg), 0)
 	}
 	return dangerousArgv(shellFields(seg), 0)
 }
@@ -364,8 +364,10 @@ var windowsWipers = map[string]bool{
 }
 
 // windowsBase is how Windows names the program: no directory (either slash),
-// no case, no executable extension.
+// no case, no executable extension, and none of the characters the shell
+// drops from a word: PowerShell runs r`m and r""m as rm, cmd runs d^el as del.
 func windowsBase(word string) string {
+	word = windowsUnescape(word)
 	if i := strings.LastIndexAny(word, `\/`); i >= 0 {
 		word = word[i+1:]
 	}
@@ -376,15 +378,76 @@ func windowsBase(word string) string {
 	return word
 }
 
-// windowsRecursive: -Recurse in any unambiguous PowerShell prefix (-r, -rec,
-// -Recurse:$true), a short POSIX cluster for Git's rm.exe (-fr, -Rf), or cmd's
-// /s, also inside a run of switches like /s/q. -Force is not one: a long
-// option with an r in it is not recursion.
+// windowsFields splits a command into words on blanks outside quotes, so a
+// quoted program path with a space ("C:\Program Files\Git\usr\bin\rm.exe")
+// stays one word.
+func windowsFields(s string) []string {
+	var out []string
+	var b strings.Builder
+	var quote rune
+	for _, r := range s {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			}
+		case r == '"' || r == '\'':
+			quote = r
+		case r == ' ' || r == '\t' || r == '\n':
+			if b.Len() > 0 {
+				out = append(out, b.String())
+				b.Reset()
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if b.Len() > 0 {
+		out = append(out, b.String())
+	}
+	return out
+}
+
+// windowsUnescape drops what PowerShell and cmd remove from a word before
+// running it: the backtick and caret escapes and quotes. More is dropped than
+// either shell would, which can only make the floor stricter.
+func windowsUnescape(word string) string {
+	return strings.Map(func(r rune) rune {
+		if strings.ContainsRune("`^\"'", r) {
+			return -1
+		}
+		return r
+	}, word)
+}
+
+// windowsRecursive: -Recurse in any PowerShell prefix (-r, -rec,
+// -Recurse:$true), a cluster of rm's own short flags with an r or
+// --recursive in any prefix for Git's rm.exe (-fr, -vfR, --rec,
+// --recursive=true), or cmd's /s, also inside a run of switches like /s/q.
+// -Force, -Filter, -LiteralPath, -Confirm are not: a parameter with an r in
+// its name is not recursion.
 func windowsRecursive(args []string) bool {
+	// Each word split again on blanks: a quote neither shell honors (' in cmd,
+	// `" in PowerShell) made windowsFields fold "' -rf x" into one word, and
+	// the flag inside went unseen (found by review).
+	var words []string
 	for _, a := range args {
+		words = append(words, strings.Fields(windowsUnescape(a))...)
+	}
+	for _, a := range words {
 		a = strings.ToLower(a)
-		if strings.HasPrefix(a, "-r") || (len(a) <= 3 && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "r")) {
-			return true
+		if name, ok := strings.CutPrefix(a, "--"); ok {
+			name, _, _ = strings.Cut(name, "=")
+			if name != "" && strings.HasPrefix("recursive", name) {
+				return true
+			}
+			continue
+		}
+		if name, ok := strings.CutPrefix(a, "-"); ok {
+			name, _, _ = strings.Cut(name, ":")
+			if name != "" && (strings.HasPrefix("recurse", name) || strings.Contains(name, "r") && strings.Trim(name, "dfirv") == "") {
+				return true
+			}
 		}
 		if strings.HasPrefix(a, "/") && slices.Contains(strings.Split(a[1:], "/"), "s") {
 			return true

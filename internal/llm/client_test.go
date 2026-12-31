@@ -1101,7 +1101,7 @@ func TestChatStalledStreamRetriable(t *testing.T) {
 			if fl, ok := w.(http.Flusher); ok {
 				fl.Flush()
 			}
-			time.Sleep(300 * time.Millisecond) // …then goes silent → watchdog should fire
+			time.Sleep(500 * time.Millisecond) // …then goes silent → watchdog should fire
 			return
 		}
 		if fl, ok := w.(http.Flusher); ok {
@@ -1113,7 +1113,7 @@ func TestChatStalledStreamRetriable(t *testing.T) {
 	defer srv.Close()
 
 	cl := NewOpenAIClient(config.LLM{BaseURL: srv.URL, Model: "fake"})
-	cl.idle = 40 * time.Millisecond
+	cl.idle = 150 * time.Millisecond // room for a slow first chunk: Windows timers tick at ~15ms
 	var retried bool
 	cl.OnRetry = func(_ int, _ time.Duration, reason string) {
 		retried = true
@@ -1266,7 +1266,7 @@ func TestChatWaitsLongerAfterASilentTry(t *testing.T) {
 		}
 		atomic.AddInt32(&reqs, 1)
 		select {
-		case <-time.After(70 * time.Millisecond):
+		case <-time.After(150 * time.Millisecond): // between one wait and two
 		case <-r.Context().Done():
 			return
 		}
@@ -1277,7 +1277,7 @@ func TestChatWaitsLongerAfterASilentTry(t *testing.T) {
 	defer srv.Close()
 
 	cl := NewOpenAIClient(config.LLM{BaseURL: srv.URL, Model: "fake", RetryAttempts: 3})
-	cl.idle = 40 * time.Millisecond
+	cl.idle = 100 * time.Millisecond // wide margins: Windows timers tick at ~15ms
 	var said []string
 	cl.OnRetry = func(_ int, _ time.Duration, why string) { said = append(said, why) }
 	m, err := cl.Chat(context.Background(), []Message{User("hi")}, nil)
@@ -1290,11 +1290,11 @@ func TestChatWaitsLongerAfterASilentTry(t *testing.T) {
 	if n := atomic.LoadInt32(&reqs); n != 2 {
 		t.Errorf("requests = %d, want 2: one cut off, one given a longer wait", n)
 	}
-	if len(said) != 1 || !strings.Contains(said[0], "next try waits up to 80ms") {
+	if len(said) != 1 || !strings.Contains(said[0], "next try waits up to 200ms") {
 		t.Errorf("retry note = %q, want it to say the next try waits longer", said)
 	}
-	if got := cl.waitIdle(); got != 80*time.Millisecond {
-		t.Errorf("wait after success = %v, want it kept at 80ms for the next, longer prompt", got)
+	if got := cl.waitIdle(); got != 200*time.Millisecond {
+		t.Errorf("wait after success = %v, want it kept at 200ms for the next, longer prompt", got)
 	}
 }
 

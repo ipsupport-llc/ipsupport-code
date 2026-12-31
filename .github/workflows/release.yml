@@ -40,10 +40,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # No Go cache here: the trinix job runs the image's Go on the same
+      # cache scope, and what it saved would be restored into this build.
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
       # ci.yml already runs the race suite on every commit; a tag points at a
       # commit that passed it. Re-run the plain (non-race) suite as a fast guard
       # against a tag that somehow skipped CI, without paying for race again.
@@ -51,24 +53,43 @@ jobs:
         run: make test
       - name: build
         run: make release VERSION="${{ github.ref_name }}"
+      # Into a folder of its own, and only the two names expected taken from
+      # it: the job that made it ran the image's Go, and anything else it
+      # might hold (an ipsupport-code-windows-amd64.exe) must not replace a
+      # binary built here. A download that fails leaves trinix out, not the
+      # release.
       - name: trinix's binaries
         if: needs.trinix.result == 'success'
+        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: trinix
-          path: dist
+          path: ${{ runner.temp }}/trinix
       - name: package archives
         run: |
-          chmod +x dist/ipsupport-code-* # an artifact keeps no file modes
+          for a in amd64 riscv64; do
+            f="$RUNNER_TEMP/trinix/ipsupport-code-trinix-$a"
+            if [ -f "$f" ] && [ ! -L "$f" ]; then
+              cp "$f" dist/ && chmod +x "dist/ipsupport-code-trinix-$a" # an artifact keeps no file modes
+            else
+              echo "::warning::no trinix-$a binary: published without it"
+            fi
+          done
           make package VERSION="${{ github.ref_name }}"
       - name: publish release
         env:
           GH_TOKEN: ${{ github.token }}
+        # A re-run (say, after a failed trinix job) finds the release there:
+        # its files are replaced, the trinix ones added.
         run: |
-          gh release create "${{ github.ref_name }}" \
-            dist/*.tar.gz dist/*.zip dist/checksums.txt \
-            --title "${{ github.ref_name }}" \
-            --generate-notes
+          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+            gh release upload "${{ github.ref_name }}" dist/*.tar.gz dist/*.zip dist/checksums.txt --clobber
+          else
+            gh release create "${{ github.ref_name }}" \
+              dist/*.tar.gz dist/*.zip dist/checksums.txt \
+              --title "${{ github.ref_name }}" \
+              --generate-notes
+          fi
 
   # The Scoop bucket (ipsupport-llc/scoop-bucket, shared with LLMTray) follows
   # the release: version, URLs and the zips' SHA-256 from checksums.txt,

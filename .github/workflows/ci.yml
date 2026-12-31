@@ -53,6 +53,12 @@ jobs:
         run: make build
       - name: build (darwin/windows cross)
         run: GOOS=darwin GOARCH=arm64 go build ./... && GOOS=windows GOARCH=amd64 go build ./... && GOOS=windows GOARCH=arm64 go build ./...
+      - name: the Go that builds for trinix
+        run: |
+          sh packaging/trinix/fetch-go.sh "$RUNNER_TEMP/trinix-go"
+          echo "TRINIX_GO=$RUNNER_TEMP/trinix-go/bin/go" >> "$GITHUB_ENV"
+      - name: build (trinix)
+        run: make release PLATFORMS="trinix/amd64 trinix/riscv64"
 
   # The macOS sandbox (Seatbelt) can only be exercised on macOS, so run the
   # sandbox package's tests there — they execute real sandbox-exec confinement.

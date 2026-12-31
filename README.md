@@ -64,6 +64,12 @@ curl -fsSL https://raw.githubusercontent.com/ipsupport-llc/ipsupport-code/main/s
 That installs the latest **nightly**; append `-s -- latest` for the newest stable
 release, `-s -- v0.22.0` for a specific tag, or a second arg for a custom path.
 
+On **trinix**, which has `wget` and no `curl`:
+
+```sh
+wget -q -O install.sh https://raw.githubusercontent.com/ipsupport-llc/ipsupport-code/main/scripts/install.sh && sh install.sh
+```
+
 **Windows** (PowerShell) — installs to `%LOCALAPPDATA%\Programs\ipsupport-code`,
 verifies the SHA-256, and adds it to your user PATH:
 
@@ -99,7 +105,7 @@ Likewise, `update` then points you at `scoop update ipsupport-code`.
 [latest release](https://github.com/ipsupport-llc/ipsupport-code/releases/latest)
 (or the rolling [`nightly`](https://github.com/ipsupport-llc/ipsupport-code/releases/tag/nightly)):
 `darwin-arm64` (Apple Silicon), `darwin-amd64` (Intel Mac), `linux-amd64`,
-`linux-arm64`, `windows-amd64`, `windows-arm64`. Each release also ships `checksums.txt` (SHA-256).
+`linux-arm64`, `windows-amd64`, `windows-arm64`, `trinix-amd64`, `trinix-riscv64`. Each release also ships `checksums.txt` (SHA-256).
 
 ```sh
 tar -xzf ipsupport-code_*_darwin-arm64.tar.gz   # .zip on Windows

@@ -3,7 +3,8 @@
 [trinix](https://trinixos.com) is one of the release's platforms, on x86_64 and
 riscv64. Go does not know it, so its binaries are built by a Go that does:
 
-    make release TRINIX_GO=/path/to/go/bin/go
+    sh packaging/trinix/fetch-go.sh /tmp/trinix-go      # linux/amd64, needs docker
+    make release TRINIX_GO=/tmp/trinix-go/bin/go
 
 Without `TRINIX_GO` the trinix targets are left out, and the build says so.
 

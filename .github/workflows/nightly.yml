@@ -60,6 +60,11 @@ jobs:
       - name: tests (race)
         if: steps.same.outputs.skip != 'true'
         run: make race
+      - name: the Go that builds for trinix
+        if: steps.same.outputs.skip != 'true'
+        run: |
+          sh packaging/trinix/fetch-go.sh "$RUNNER_TEMP/trinix-go"
+          echo "TRINIX_GO=$RUNNER_TEMP/trinix-go/bin/go" >> "$GITHUB_ENV"
       - name: build & package archives
         if: steps.same.outputs.skip != 'true'
         run: make archives VERSION="nightly-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)"

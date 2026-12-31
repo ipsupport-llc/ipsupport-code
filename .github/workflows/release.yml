@@ -24,6 +24,10 @@ jobs:
       # against a tag that somehow skipped CI, without paying for race again.
       - name: tests
         run: make test
+      - name: the Go that builds for trinix
+        run: |
+          sh packaging/trinix/fetch-go.sh "$RUNNER_TEMP/trinix-go"
+          echo "TRINIX_GO=$RUNNER_TEMP/trinix-go/bin/go" >> "$GITHUB_ENV"
       - name: build & package archives
         run: make archives VERSION="${{ github.ref_name }}"
       - name: publish release

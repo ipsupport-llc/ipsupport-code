@@ -17,8 +17,9 @@ var (
 	cGoal = lipgloss.NewStyle().Foreground(lipgloss.Color("13"))
 	cDim  = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	// cBright is the newest shell/web call and its output; earlier ones are
-	// cDim, so the one that just ran stands out.
-	cBright = lipgloss.NewStyle().Foreground(lipgloss.Color("15"))
+	// cDim, so the one that just ran stands out. No color of its own: the
+	// terminal theme's normal text, which white (15) outshone.
+	cBright = lipgloss.NewStyle()
 
 	// diffCtx styles unchanged context lines in a diff. Added/removed rows are
 	// built with raw ANSI in tui.go so a full-row background can coexist with

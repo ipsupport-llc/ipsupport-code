@@ -4212,18 +4212,33 @@ func (m *tuiModel) callRows(c *callRef, latest bool) []string {
 	return []string{line}
 }
 
-// resultLines draws a tracked call's output, uncolored: bright while its call
-// is the newest, dim after; the marker says how it went.
+// resultLines draws a tracked call's output, uncolored: normal text while its
+// call is the newest, dim after; the marker says how it went. A shell result
+// starts with its "exit N" line (internal/tool/run.go), which is not output:
+// it is green for 0 and red otherwise.
 func resultLines(e uiEvent, content string, latest bool) []string {
 	style := cDim
 	if latest {
 		style = cBright
 	}
-	if isErr, _ := e.fields["is_error"].(bool); isErr {
-		return outputLines(content, "✖", style)
+	isErr, _ := e.fields["is_error"].(bool)
+	marker := "→"
+	if isErr {
+		marker = "✖"
 	}
-	return outputLines(content, "→", style)
+	out := outputLines(content, marker, style)
+	first, _, _ := strings.Cut(content, "\n")
+	if tool, _ := e.fields["tool"].(string); tool == "run" && exitLine.MatchString(first) {
+		status := cOk
+		if first != "exit 0" {
+			status = cErr
+		}
+		out[0] = cDim.Render("  "+marker+" ") + status.Render(first)
+	}
+	return out
 }
+
+var exitLine = regexp.MustCompile(`^exit -?\d+$`)
 
 // redrawCall draws c again in place, as the newest call or not, with its
 // output if it has any. Rows changed since (a /clear wiped them) are left

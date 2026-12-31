@@ -53,12 +53,19 @@ jobs:
         run: make build
       - name: build (darwin/windows cross)
         run: GOOS=darwin GOARCH=arm64 go build ./... && GOOS=windows GOARCH=amd64 go build ./... && GOOS=windows GOARCH=arm64 go build ./...
+
+  # trinix is built by a Go that comes as an image (packaging/trinix): in a
+  # job of its own, so a trinix break shows as itself and not as the tests.
+  trinix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: the Go that builds for trinix
-        run: |
-          sh packaging/trinix/fetch-go.sh "$RUNNER_TEMP/trinix-go"
-          echo "TRINIX_GO=$RUNNER_TEMP/trinix-go/bin/go" >> "$GITHUB_ENV"
+        run: sh packaging/trinix/fetch-go.sh "$RUNNER_TEMP/trinix-go"
       - name: build (trinix)
-        run: make release PLATFORMS="trinix/amd64 trinix/riscv64"
+        run: make release PLATFORMS="trinix/amd64 trinix/riscv64" TRINIX_GO="$RUNNER_TEMP/trinix-go/bin/go"
 
   # The macOS sandbox (Seatbelt) can only be exercised on macOS, so run the
   # sandbox package's tests there — they execute real sandbox-exec confinement.

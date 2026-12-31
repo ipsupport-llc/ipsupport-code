@@ -122,6 +122,9 @@ def main():
                     body = (HERE / body).read_text()
                 else:
                     body = HEADER + '//go:build trinix\n\n' + body
+                if (dst / e[1]).exists():
+                    # the module has it now: look at theirs before writing ours over it
+                    raise SystemExit(f'deps: {mod} has {e[1]} already')
                 (dst / e[1]).write_text(body)
         replaces.append((mod, dst))
     gover = go('list', '-m', '-f', '{{.GoVersion}}')

@@ -10,7 +10,7 @@ TRINIX_GO ?=
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: build release archives test race vet fmt fmtcheck tidy clean
+.PHONY: build release archives package test race vet fmt fmtcheck tidy clean
 
 build: ## host binary for local testing
 	go build -ldflags "$(LDFLAGS)" -o dist/$(BIN) $(PKG)
@@ -30,7 +30,10 @@ release: ## stripped static binaries for every target into dist/
 	  CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags "$(LDFLAGS)" -o dist/$(BIN)-$$os-$$arch$$ext $(PKG); \
 	done
 
-archives: release ## package the release binaries into .tar.gz/.zip + SHA-256 checksums
+archives: release ## build, then package as below
+	@$(MAKE) --no-print-directory package VERSION="$(VERSION)"
+
+package: ## package the binaries in dist/ into .tar.gz/.zip + SHA-256 checksums
 	@set -e; cd dist; rm -f *.tar.gz *.zip checksums.txt; \
 	for f in $(BIN)-*; do \
 	  oa=$${f#$(BIN)-}; \

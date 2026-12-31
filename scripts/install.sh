@@ -65,6 +65,9 @@ json=$(cat "$tmp/release.json")
 url=$(printf '%s' "$json" | grep -o "https://[^\"]*_${os}-${arch}\.tar\.gz" | head -n1)
 sums=$(printf '%s' "$json" | grep -o "https://[^\"]*checksums\.txt" | head -n1)
 [ -n "$url" ] || die "no ${os}-${arch} asset in the $TAG release"
+# Nothing to check a download against, nothing installed: a nightly caught
+# between its uploads can list the archives before checksums.txt.
+[ -n "$sums" ] || die "the $TAG release has no checksums.txt — try again in a minute"
 
 # A release can carry more than one build for a platform — the rolling nightly
 # does while a run swaps its assets, and did for days when stale ones were left

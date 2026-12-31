@@ -11,7 +11,32 @@ permissions:
   contents: write
 
 jobs:
+  # trinix's binaries are built by a Go that comes as an image
+  # (packaging/trinix/fetch-go.sh), so in a job of their own: it can read the
+  # repo and nothing else, the release token and the other platforms' binaries
+  # are out of its reach, and a trinix failure leaves the release to go out
+  # without trinix rather than not at all.
+  trinix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: the Go that builds for trinix
+        run: sh packaging/trinix/fetch-go.sh "$RUNNER_TEMP/trinix-go"
+      - name: build
+        run: make release PLATFORMS="trinix/amd64 trinix/riscv64" TRINIX_GO="$RUNNER_TEMP/trinix-go/bin/go" VERSION="${{ github.ref_name }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trinix
+          path: dist/ipsupport-code-trinix-*
+          if-no-files-found: error
+
   release:
+    needs: trinix
+    if: ${{ !cancelled() }} # with trinix or without it
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -24,12 +49,18 @@ jobs:
       # against a tag that somehow skipped CI, without paying for race again.
       - name: tests
         run: make test
-      - name: the Go that builds for trinix
+      - name: build
+        run: make release VERSION="${{ github.ref_name }}"
+      - name: trinix's binaries
+        if: needs.trinix.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: trinix
+          path: dist
+      - name: package archives
         run: |
-          sh packaging/trinix/fetch-go.sh "$RUNNER_TEMP/trinix-go"
-          echo "TRINIX_GO=$RUNNER_TEMP/trinix-go/bin/go" >> "$GITHUB_ENV"
-      - name: build & package archives
-        run: make archives VERSION="${{ github.ref_name }}"
+          chmod +x dist/ipsupport-code-* # an artifact keeps no file modes
+          make package VERSION="${{ github.ref_name }}"
       - name: publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,7 +79,9 @@ jobs:
   # bucket back to an older version (a slower or re-run older tag).
   scoop:
     needs: release
-    if: ${{ !contains(github.ref_name, '-') }}
+    # needs.release.result, not the implied success(): that also counts the
+    # trinix job, and a release out without trinix still gets its Scoop bump.
+    if: ${{ !cancelled() && needs.release.result == 'success' && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     environment: scoop-bucket
     concurrency:

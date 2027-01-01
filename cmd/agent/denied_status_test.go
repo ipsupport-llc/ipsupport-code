@@ -64,6 +64,16 @@ func TestARunResultUnderADeniedRowShows(t *testing.T) {
 	if countIn(m.history, "all tests passed") == 0 {
 		t.Errorf("the foreground call's result was hidden under a denial:\n%s", strings.Join(m.history, "\n"))
 	}
+
+	// And when the foreground command failed: an error, but not a refusal.
+	m.Update(eventMsg{kind: "tool_call", fields: map[string]any{"call_seq": int64(6), "tool": "run", "action": "shell", "params": map[string]any{"command": "make lint"}}})
+	m.Update(approvalMsg{kind: "run", detail: "make lint", reply: make(chan bool, 1)})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m.Update(eventMsg{kind: "observation", fields: map[string]any{"call_seq": int64(6), "tool": "run", "action": "shell", "is_error": true, "content": "exit 2\nlint found 3 problems"}})
+	if countIn(m.history, "lint found 3 problems") == 0 {
+		t.Errorf("the foreground call's failure was hidden under a denial:\n%s", strings.Join(m.history, "\n"))
+	}
 }
 
 // On a tall terminal a command can fit the panel and still be longer than a

@@ -4315,12 +4315,13 @@ func (m *tuiModel) routeResult(e uiEvent) bool {
 	c.obs = &e
 	latest := c == m.runCalls[len(m.runCalls)-1]
 	if c.denied && c.out != nil {
-		if isErr, _ := e.fields["is_error"].(bool); isErr {
+		if deniedResult(e) {
 			return true // its status line is already there; the "was not run: <command>" would repeat it
 		}
-		// It ran, so this row was not the denied call: a sub-agent asked for
-		// the same command, and its denial was taken for this one (found by
-		// review). What ran is shown, not hidden under "denied".
+		// Not a refusal, so this row was not the denied call: a sub-agent
+		// asked for the same command, and its denial was taken for this one
+		// (found by review). What happened is shown, not hidden under
+		// "denied" — a failure as much as a success.
 		c.denied, c.verdict = false, ""
 		m.redrawCall(c, latest)
 		return true
@@ -4334,6 +4335,17 @@ func (m *tuiModel) routeResult(e uiEvent) bool {
 	c.outStart, c.out = len(m.history), m.resultRows(c, latest)
 	m.push(c.out...)
 	return true
+}
+
+// deniedResult reports whether e is a tool's answer to a refusal — the run
+// tool's "command denied by user: …", the gate's "run … denied by user", a
+// prompt that ran out ("… was not run: nobody answered …") — rather than what
+// a command that ran printed, which starts "exit N", or its timeout.
+func deniedResult(e uiEvent) bool {
+	isErr, _ := e.fields["is_error"].(bool)
+	content, _ := e.fields["content"].(string)
+	return isErr && !strings.HasPrefix(content, "exit ") &&
+		(strings.Contains(content, "denied by user") || strings.Contains(content, " was not run: nobody answered"))
 }
 
 // logCall pushes c as the newest call; the one before it dims.

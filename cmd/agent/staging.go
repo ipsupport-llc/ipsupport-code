@@ -495,7 +495,7 @@ func (m *tuiModel) stagedView() []string {
 		value, _ := m.stagedRowView(e.key, live)
 		switch {
 		case e.key == "removeprovider":
-			parts = append(parts, "remove "+e.prov)
+			parts = append(parts, "remove "+showControls(e.prov)) // a workspace provider's name is the checkout's
 			continue
 		case value == "": // made for another connection than the one in use
 			value = e.value

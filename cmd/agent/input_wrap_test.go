@@ -1,19 +1,23 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/ipsupport-llc/ipsupport-code/internal/config"
 )
 
 // wrapTUI is a TUI with the input box as the real one is set up, at w columns.
 func wrapTUI(t *testing.T, w int) *tuiModel {
 	t.Helper()
 	m := newTestTUI(t)
-	m.input = newInput()
+	m.input = newInput("")
 	model, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: 30})
 	return model.(*tuiModel)
 }
@@ -94,16 +98,48 @@ func TestArrowsWalkTheRowsOfAWrappedLine(t *testing.T) {
 
 // The word keys follow the system's text fields: option+←/→ on macOS,
 // ctrl+←/→ on Windows and Linux, alt+b/f everywhere. Reported: ctrl+←/→ did
-// nothing on Windows.
+// nothing on Windows. word_keys picks otherwise: "alt" keeps alt+←/→ on Linux
+// for whoever relied on it there.
 func TestWordKeysFollowTheSystem(t *testing.T) {
-	for goos, want := range map[string][2]string{
-		"darwin": {"alt+left alt+b", "alt+right alt+f"}, "windows": {"ctrl+left alt+b", "ctrl+right alt+f"},
-		"linux": {"ctrl+left alt+b", "ctrl+right alt+f"}, "freebsd": {"ctrl+left alt+b", "ctrl+right alt+f"},
+	const (
+		alt  = "alt+left alt+b | alt+right alt+f"
+		ctrl = "ctrl+left alt+b | ctrl+right alt+f"
+		both = "ctrl+left alt+left alt+b | ctrl+right alt+right alt+f"
+	)
+	for _, c := range []struct{ goos, pref, want string }{
+		{"darwin", "", alt}, {"windows", "", ctrl}, {"linux", "", ctrl}, {"freebsd", "", ctrl},
+		{"linux", "alt", alt}, {"windows", "alt", alt}, {"darwin", "ctrl", ctrl},
+		{"linux", "both", both}, {"darwin", "both", both},
+		{"linux", " ALT ", alt},                            // case and blanks don't matter
+		{"linux", "emacs", ctrl}, {"darwin", "emacs", alt}, // unknown: the system's
 	} {
-		back, fwd := wordKeys(goos)
-		if got := [2]string{strings.Join(back, " "), strings.Join(fwd, " ")}; got != want {
-			t.Errorf("%s: word keys %q, want %q", goos, got, want)
+		back, fwd := wordKeys(c.goos, c.pref)
+		if got := strings.Join(back, " ") + " | " + strings.Join(fwd, " "); got != c.want {
+			t.Errorf("%s, word_keys %q: %q, want %q", c.goos, c.pref, got, c.want)
 		}
+	}
+}
+
+// word_keys is the user's, in the global config: a checkout's file does not
+// rebind someone's keys.
+func TestWordKeysAreGlobalOnly(t *testing.T) {
+	home := t.TempDir()
+	setHome(t, home)
+	if err := os.MkdirAll(filepath.Dir(config.GlobalPath()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config.GlobalPath(), []byte(`{"word_keys": "alt"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, ".agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".agent", "config.json"), []byte(`{"word_keys": "ctrl"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := config.Load(ws); err != nil || cfg.WordKeys != "alt" {
+		t.Errorf("word_keys = %q (%v), want the user's \"alt\" over the workspace's \"ctrl\"", cfg.WordKeys, err)
 	}
 }
 

@@ -301,6 +301,11 @@ type Config struct {
 	// the built-in 2 minutes. Not run.timeout_seconds, which limits how long a
 	// command may RUN once approved.
 	ApprovalWaitSeconds int `json:"approval_wait_seconds,omitempty"`
+	// WordKeys is which arrows move the input's cursor a word: "" follows the
+	// system (option+arrows on macOS, ctrl+arrows elsewhere), "alt", "ctrl"
+	// or "both". alt+b/f do in every mode. Global only, like the wait above:
+	// a checkout's file does not rebind someone's keys.
+	WordKeys string `json:"word_keys,omitempty"`
 	// SessionBudgetUSD caps estimated spend for one run of the process: once this
 	// session's estimated cost reaches it, new tasks are refused until it's raised.
 	// 0 disables the guard.
@@ -1414,6 +1419,7 @@ func Load(workspace string) (Config, error) {
 	// How long a person has to answer a prompt is theirs to say: a checkout's
 	// approval_wait_seconds: 1 would deny every prompt before it was read.
 	trustedApprovalWait := cfg.ApprovalWaitSeconds
+	trustedWordKeys := cfg.WordKeys
 
 	abs, err := filepath.Abs(workspace)
 	if err != nil {
@@ -1426,6 +1432,7 @@ func Load(workspace string) (Config, error) {
 	cfg.LLM, cfg.Providers, cfg.Telemetry = trustedLLM, trustedProviders, trustedTelemetry
 	cfg.RiskCheck = cfg.RiskCheck || trustedRiskCheck
 	cfg.ApprovalWaitSeconds = trustedApprovalWait
+	cfg.WordKeys = trustedWordKeys
 
 	// What the workspace may add to the connection: providers without a key,
 	// each used only once the user has approved its address.

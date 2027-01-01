@@ -257,8 +257,8 @@ type modelsMsg struct { // /model result: lines to show, or setTo to switch mode
 type mcpMsg struct{ text string } // /mcp result: the server/tool catalog
 
 // newInput is the input box as the TUI sets it up (tests build it too: how it
-// wraps and which keys it takes are what they check).
-func newInput() textarea.Model {
+// wraps and which keys it takes are what they check). wordPref is word_keys.
+func newInput(wordPref string) textarea.Model {
 	in := textarea.New()
 	in.Placeholder = defaultPlaceholder
 	in.ShowLineNumbers = false
@@ -272,7 +272,7 @@ func newInput() textarea.Model {
 	})
 	// Enter submits (handled in handleKey); alt+enter / ctrl+j insert a newline.
 	in.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("alt+enter", "ctrl+j"))
-	back, fwd := wordKeys(runtime.GOOS)
+	back, fwd := wordKeys(runtime.GOOS, wordPref)
 	in.KeyMap.WordBackward = key.NewBinding(key.WithKeys(back...))
 	in.KeyMap.WordForward = key.NewBinding(key.WithKeys(fwd...))
 	in.FocusedStyle.CursorLine = lipgloss.NewStyle() // no full-width highlight bar
@@ -281,17 +281,32 @@ func newInput() textarea.Model {
 	return in
 }
 
-// wordKeys are the keys that move the input's cursor a word back and forward,
-// as the system's own text fields do: option+←/→ on macOS (where ctrl+←/→
-// switch Spaces), ctrl+←/→ on Windows and Linux. The textarea binds only the
-// macOS ones, so ctrl+←/→ did nothing on Windows (reported). alt+b/f, the
-// readline keys, work everywhere, like ctrl+a/e — and they are what macOS
-// terminals send for option+←/→ over ssh to ipco on a Linux host.
-func wordKeys(goos string) (back, fwd []string) {
-	if goos == "darwin" {
-		return []string{"alt+left", "alt+b"}, []string{"alt+right", "alt+f"}
+// wordKeys are the keys that move the input's cursor a word back and forward.
+// By default, as the system's own text fields do: option+←/→ on macOS (where
+// ctrl+←/→ switch Spaces), ctrl+←/→ on Windows and Linux. The textarea binds
+// only the macOS ones on every system, so ctrl+←/→ did nothing on Windows
+// (reported), and alt+←/→ worked on Linux — word_keys "alt" keeps that, for
+// whoever relies on it; "ctrl" and "both" are the others, and anything else is
+// the default. alt+b/f, the readline keys, work in every mode, like ctrl+a/e —
+// and they are what macOS terminals send for option+←/→ over ssh to ipco on a
+// Linux host.
+func wordKeys(goos, pref string) (back, fwd []string) {
+	alt, ctrl := goos == "darwin", goos != "darwin"
+	switch strings.ToLower(strings.TrimSpace(pref)) {
+	case "alt":
+		alt, ctrl = true, false
+	case "ctrl":
+		alt, ctrl = false, true
+	case "both":
+		alt, ctrl = true, true
 	}
-	return []string{"ctrl+left", "alt+b"}, []string{"ctrl+right", "alt+f"}
+	if ctrl {
+		back, fwd = append(back, "ctrl+left"), append(fwd, "ctrl+right")
+	}
+	if alt {
+		back, fwd = append(back, "alt+left"), append(fwd, "alt+right")
+	}
+	return append(back, "alt+b"), append(fwd, "alt+f")
 }
 
 // newTUIModel installs the UI bridge as the agent's tracer + approver, wires the
@@ -305,7 +320,7 @@ func (a *app) newTUIModel(ctx context.Context) (*tuiModel, error) {
 		return nil, err
 	}
 
-	in := newInput()
+	in := newInput(a.cfg.WordKeys)
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Points

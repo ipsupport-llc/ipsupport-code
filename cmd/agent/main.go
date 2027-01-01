@@ -5378,6 +5378,8 @@ func (a *app) command(ctx context.Context, line string) (quit bool) {
 			}
 			a.runOne(ctx, goal)
 		}
+	case "/continue": // as in the TUI: "continue", and what follows as what next
+		a.runOne(ctx, strings.TrimSpace("continue "+rest))
 	case "/exit", "/quit":
 		return true
 	default:

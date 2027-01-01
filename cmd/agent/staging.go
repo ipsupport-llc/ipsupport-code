@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/charmbracelet/x/ansi"
 	"maps"
 	"slices"
 	"strconv"
@@ -457,8 +458,15 @@ func (m *tuiModel) applyStaged(e stagedEdit) (cmd tea.Cmd, rewire, ok bool) {
 				if c.get(&start) != e.value { // it moved: one line, whatever the presses said
 
 					label, _, _ := m.configRowView(e.key)
-					line := cDim.Render("  " + label + ": " + m.shadowLabel(e.key, start) + " → " + m.shadowLabel(e.key, s))
-					m.replaceRows(at, slices.Clone(m.history[at:]), []string{line})
+					rows := []string{cDim.Render("  " + label + ": " + m.shadowLabel(e.key, start) + " → " + m.shadowLabel(e.key, s))}
+					// A press's note or error stays: "this project's config sets
+					// it", or a save that failed (found by review).
+					for _, r := range m.history[at:] {
+						if t := strings.ToLower(strings.TrimSpace(ansi.Strip(r))); strings.HasPrefix(t, "note:") || strings.HasPrefix(t, "warning") || strings.HasPrefix(t, "error") {
+							rows = append(rows, r)
+						}
+					}
+					m.replaceRows(at, slices.Clone(m.history[at:]), rows)
 				}
 				return cmd, false, true
 			}
@@ -492,7 +500,7 @@ func (m *tuiModel) stagedView() []string {
 		case value == "": // made for another connection than the one in use
 			value = e.value
 		}
-		parts = append(parts, label+" → "+value)
+		parts = append(parts, label+" → "+showControls(value)) // a model id is the server's text: one row
 	}
 	row := "  ⏳ when the task ends: " + strings.Join(parts, " · ") + "  (/config to change)"
 	return []string{cDim.Render(fitWidth(row, m.width))}
@@ -526,10 +534,17 @@ func (m *tuiModel) stagedRowView(key, liveValue string) (value, hint string) {
 	case key == "provider", key == "model":
 		return e.value, "staged — now " + liveValue + " · switches when the task ends"
 	}
-	if _, ok := cycleRows[key]; ok {
+	if c, ok := cycleRows[key]; ok {
+		// Where applyStaged will land: it presses until the row reads e.value,
+		// from wherever the row is then. Counting e.steps from now showed
+		// another value once the row moved meanwhile (the mode, by shift+tab;
+		// found by review).
 		s := m.liveShadow()
-		for range e.steps {
-			cycleRows[key].step(&s)
+		for range len(colorCycle) + 8 {
+			if c.get(&s) == e.value {
+				break
+			}
+			c.step(&s)
 		}
 		return m.shadowLabel(key, s), "staged — now " + liveValue + " · applies when the task ends"
 	}

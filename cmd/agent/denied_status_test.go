@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -46,5 +47,40 @@ func TestADeniedCallShowsAStatusNotItsCommandAgain(t *testing.T) {
 		if strings.Contains(log, "was not run") || strings.Contains(log, "denied by user") {
 			t.Errorf("%s: the tool's result text was printed:\n%s", tc.name, log)
 		}
+	}
+}
+
+// A sub-agent asking for a command the foreground is already running had its
+// denial taken for the foreground call. When that call's result comes in and
+// it ran, the result shows, not "denied".
+func TestARunResultUnderADeniedRowShows(t *testing.T) {
+	m := newTestTUI(t)
+	m.state = stRunning
+	m.Update(eventMsg{kind: "tool_call", fields: map[string]any{"call_seq": int64(5), "tool": "run", "action": "shell", "params": map[string]any{"command": "make test"}}})
+	m.Update(approvalMsg{kind: "run", detail: "make test", reply: make(chan bool, 1)}) // the sub-agent's
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m.Update(eventMsg{kind: "observation", fields: map[string]any{"call_seq": int64(5), "tool": "run", "action": "shell", "is_error": false, "content": "exit 0\nall tests passed"}})
+	if countIn(m.history, "all tests passed") == 0 {
+		t.Errorf("the foreground call's result was hidden under a denial:\n%s", strings.Join(m.history, "\n"))
+	}
+}
+
+// On a tall terminal a command can fit the panel and still be longer than a
+// run call's log entry, which stops at maxRunCallLines: it goes to the log
+// whole on arrival, or once answered its tail is readable nowhere.
+func TestALongCommandOnATallScreenIsWholeInTheLog(t *testing.T) {
+	m := newTestTUI(t)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 90})
+	m.state = stRunning
+	var lines []string
+	for i := 1; i <= maxRunCallLines+5; i++ {
+		lines = append(lines, fmt.Sprintf("echo row-%02d", i))
+	}
+	m.Update(approvalMsg{kind: "run", detail: strings.Join(lines, "\n"), reply: make(chan bool, 1)})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	if last := fmt.Sprintf("row-%02d", maxRunCallLines+5); countIn(m.history, last) == 0 {
+		t.Errorf("the last line %q of a denied long command is not in the log", last)
 	}
 }

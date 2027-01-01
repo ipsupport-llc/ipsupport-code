@@ -1395,5 +1395,5 @@ func colorLabel(c lipgloss.Color) string {
 			return "▮ " + name
 		}
 	}
-	return "▮ " + code
+	return "▮ " + showControls(code) // a checkout's config may set it to anything
 }

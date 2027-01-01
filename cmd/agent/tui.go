@@ -4170,7 +4170,10 @@ const minLogRows = 3
 func (m *tuiModel) approvalTooTall(req approvalReq) bool {
 	_, body := m.approvalLines(req)
 	room := m.height - 1 - m.footerRows() - minLogRows
-	return len(body) > max(min(m.panelRoom(), room-2), 1)
+	// Nor longer than a run call's own log entry: held, answered, it would go
+	// there cut at maxRunCallLines, and once the prompt closed its tail was
+	// readable nowhere (found by review, on a tall terminal).
+	return len(body) > max(min(m.panelRoom(), room-2, maxRunCallLines), 1)
 }
 
 // footerRows is how many rows View puts under the log besides the approval
@@ -4309,7 +4312,15 @@ func (m *tuiModel) routeResult(e uiEvent) bool {
 	c.obs = &e
 	latest := c == m.runCalls[len(m.runCalls)-1]
 	if c.denied && c.out != nil {
-		return true // its status line is already there; the "was not run: <command>" would repeat it
+		if isErr, _ := e.fields["is_error"].(bool); isErr {
+			return true // its status line is already there; the "was not run: <command>" would repeat it
+		}
+		// It ran, so this row was not the denied call: a sub-agent asked for
+		// the same command, and its denial was taken for this one (found by
+		// review). What ran is shown, not hidden under "denied".
+		c.denied, c.verdict = false, ""
+		m.redrawCall(c, latest)
+		return true
 	}
 	m.redrawCall(c, latest)
 	if !latest && len(c.rows) > 0 {

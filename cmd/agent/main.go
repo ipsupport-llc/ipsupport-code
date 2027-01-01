@@ -5378,6 +5378,8 @@ func (a *app) command(ctx context.Context, line string) (quit bool) {
 			}
 			a.runOne(ctx, goal)
 		}
+	case "/continue": // as in the TUI: "continue", and what follows as what next
+		a.runOne(ctx, strings.TrimSpace("continue "+rest))
 	case "/exit", "/quit":
 		return true
 	default:
@@ -6124,6 +6126,7 @@ func helpText() string {
   /budget [usd]    cap estimated spend per run (refuses new tasks once hit; off to disable)
   /jobs            background sub-agent jobs: list · result <id> · kill <id>
   /steer <note>    fold a note into a RUNNING task without stopping it (esc cancels)
+  /continue [next] go on with a task that was cancelled or cut off
   /btw <question>  ask a quick side question mid-task — one-turn answer, no tools, task keeps going
   /snip [name]     prompt templates: /snip <name> recalls into the input · save <name> [text] · list · rm <name>
   /diff            show uncommitted changes in the workspace (what the agent changed)

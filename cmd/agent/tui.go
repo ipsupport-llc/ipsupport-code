@@ -100,6 +100,7 @@ type tuiModel struct {
 	preApprove    uiState         // state being interrupted when stApprove was entered — stRunning normally, or stIdle when a background job's approval is answered via ↑ while idle; restored when the approval is resolved
 	approveChoice bool            // selected Yes(true)/No(false) while answering an approval
 	approveBy     time.Time       // when the pending approval is denied for want of an answer (see approvalTimeout)
+	apShown       time.Time       // since when it has been on screen, zero while a panel hides it (see focusApproval)
 	cfgCursor     int             // selected row in the /config panel (stConfig)
 	cfgPending    []stagedEdit    // /config changes made while a task ran; saved when it ends (staging.go)
 	cfgPhase      int             // stConfig sub-flow: cfgPhaseList, or an add-provider form field
@@ -634,6 +635,7 @@ const tuiDebugTimingThreshold = 15 * time.Millisecond
 
 func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	defer m.keepPendingReadable()
+	defer m.trackApprovalShown()
 	if tuiDebugTiming {
 		start := time.Now()
 		defer func() {
@@ -732,6 +734,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.pending = &req
+		m.apShown = time.Time{} // set once it is on screen (trackApprovalShown)
 		m.approveBy = time.Now().Add(approvalTimeout)
 		// Do NOT fetch the next approval yet — that would overwrite m.pending and
 		// orphan this one's reply channel (a hang when the model batches calls).
@@ -4456,14 +4459,35 @@ func (m *tuiModel) logAnswer(req approvalReq, ok bool, note string) {
 }
 
 // focusApproval moves the keys to the pending prompt (↑): the input greys
-// out and the request in the panel lights up. No is selected: ↑ is also the
-// key for the previous message, and an approval that landed just before it
-// would otherwise be one Enter from yes, unseen (found by review).
+// out and the request in the panel lights up. Yes is selected, so ↑ Enter
+// answers it: ↑ is the step that keeps typing from answering, and ↑ ← Enter
+// was one key too many (Stas). But ↑ is also the key for the previous
+// message, and a prompt that came in just before it would be one Enter from
+// yes, unseen (found by review): one on screen for less than approvalFresh
+// starts on No, counted from when it could be seen: one that came in behind
+// /config is new when the panel closes.
 func (m *tuiModel) focusApproval() {
 	m.preApprove = m.state
 	m.state = stApprove
-	m.approveChoice = false
+	m.approveChoice = !m.apShown.IsZero() && time.Since(m.apShown) >= approvalFresh
 }
+
+// trackApprovalShown keeps apShown: when the pending prompt came on screen,
+// zero while a panel (config, sessions, agents, rewind...) covers it. Run after
+// every message (Update).
+func (m *tuiModel) trackApprovalShown() {
+	visible := m.pending != nil && (m.state == stIdle || m.state == stRunning || m.state == stApprove)
+	switch {
+	case !visible:
+		m.apShown = time.Time{}
+	case m.apShown.IsZero():
+		m.apShown = time.Now()
+	}
+}
+
+// approvalFresh is how long a prompt has been on screen before ↑ Enter may
+// approve it. A var so tests can set it.
+var approvalFresh = time.Second
 
 // unfocusApproval goes back to typing without answering (↓ or esc).
 func (m *tuiModel) unfocusApproval() {

@@ -6713,17 +6713,43 @@ func TestApprovalAnswersOnlyAfterUp(t *testing.T) {
 	}
 }
 
-// ↑ is also the key for the previous message: an approval that lands just
-// before it must not be one Enter from yes. Focused, the prompt starts on No.
-func TestApprovalFocusStartsOnNo(t *testing.T) {
+// Focused with ↑, the prompt starts on Yes: ↑ is the step that keeps typing
+// from answering it, and ↑ Enter approves. But ↑ is also the previous message,
+// so a prompt that came in just before it starts on No.
+func TestApprovalFocusStartsOnYesUnlessJustArrived(t *testing.T) {
+	ask := func(m *tuiModel) chan bool {
+		req := approvalReq{kind: "run", detail: "go build ./...", reply: make(chan bool, 1)}
+		m.Update(approvalMsg(req))
+		return req.reply
+	}
 	m := &tuiModel{bridge: newBridge(), input: textarea.New(), state: stRunning}
 	m.input.Focus()
-	req := approvalReq{kind: "run", detail: "rm -fr build", reply: make(chan bool, 1)}
-	m.Update(approvalMsg(req))
+	reply := ask(m)
 	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
 	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
-	if ok := <-req.reply; ok {
-		t.Error("↑ then Enter approved the command; want No")
+	if ok := <-reply; ok {
+		t.Error("↑ Enter approved a prompt that had just come in; want No")
+	}
+
+	reply = ask(m)
+	m.apShown = time.Now().Add(-2 * approvalFresh) // on screen a while
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if ok := <-reply; !ok {
+		t.Error("↑ Enter did not approve a prompt that had been on screen; want Yes")
+	}
+
+	// Came in behind /config: new when the panel closes, however long ago.
+	m.state = stConfig
+	reply = ask(m)
+	m.apShown = time.Now().Add(-time.Minute) // a stale stamp must not count
+	m.Update(spinner.TickMsg{})              // a message with the panel still up
+	m.state = stRunning                      // the panel closes
+	m.Update(spinner.TickMsg{})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if ok := <-reply; ok {
+		t.Error("↑ Enter approved a prompt that had been behind a panel until now; want No")
 	}
 }
 

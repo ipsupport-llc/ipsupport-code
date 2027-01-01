@@ -272,14 +272,26 @@ func newInput() textarea.Model {
 	})
 	// Enter submits (handled in handleKey); alt+enter / ctrl+j insert a newline.
 	in.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("alt+enter", "ctrl+j"))
-	// ctrl+←/→ jump by word, as in every Windows and most Linux text fields;
-	// the textarea binds only alt+←/→ and alt+b/f (kept for macOS and readline).
-	in.KeyMap.WordBackward = key.NewBinding(key.WithKeys("ctrl+left", "alt+left", "alt+b"))
-	in.KeyMap.WordForward = key.NewBinding(key.WithKeys("ctrl+right", "alt+right", "alt+f"))
+	back, fwd := wordKeys(runtime.GOOS)
+	in.KeyMap.WordBackward = key.NewBinding(key.WithKeys(back...))
+	in.KeyMap.WordForward = key.NewBinding(key.WithKeys(fwd...))
 	in.FocusedStyle.CursorLine = lipgloss.NewStyle() // no full-width highlight bar
 	in.SetHeight(1)
 	in.Focus()
 	return in
+}
+
+// wordKeys are the keys that move the input's cursor a word back and forward,
+// as the system's own text fields do: option+←/→ on macOS (where ctrl+←/→
+// switch Spaces), ctrl+←/→ on Windows and Linux. The textarea binds only the
+// macOS ones, so ctrl+←/→ did nothing on Windows (reported). alt+b/f, the
+// readline keys, work everywhere, like ctrl+a/e — and they are what macOS
+// terminals send for option+←/→ over ssh to ipco on a Linux host.
+func wordKeys(goos string) (back, fwd []string) {
+	if goos == "darwin" {
+		return []string{"alt+left", "alt+b"}, []string{"alt+right", "alt+f"}
+	}
+	return []string{"ctrl+left", "alt+b"}, []string{"ctrl+right", "alt+f"}
 }
 
 // newTUIModel installs the UI bridge as the agent's tracer + approver, wires the

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -91,27 +92,49 @@ func TestArrowsWalkTheRowsOfAWrappedLine(t *testing.T) {
 	}
 }
 
-// ctrl+← and ctrl+→ jump by word, as in every Windows text field; alt+←/→
-// still do. Reported: ctrl+←/→ did nothing on Windows.
-func TestCtrlArrowsJumpByWord(t *testing.T) {
-	col := func(m *tuiModel) int { li := m.input.LineInfo(); return li.StartColumn + li.ColumnOffset }
-	for _, keys := range [][2]tea.KeyType{{tea.KeyCtrlLeft, tea.KeyCtrlRight}} {
-		m := wrapTUI(t, 60)
-		m.input.SetValue("alpha beta gamma") // the cursor at the end
-		m.handleKey(tea.KeyMsg{Type: keys[0]})
-		if c := col(m); c != len("alpha beta ") {
-			t.Fatalf("ctrl+← from the end: column %d, want %d (the start of gamma)", c, len("alpha beta "))
-		}
-		m.handleKey(tea.KeyMsg{Type: keys[0]})
-		m.handleKey(tea.KeyMsg{Type: keys[1]})
-		if c := col(m); c != len("alpha beta") {
-			t.Errorf("ctrl+←, ctrl+← then ctrl+→: column %d, want %d (the end of beta)", c, len("alpha beta"))
+// The word keys follow the system's text fields: option+←/→ on macOS,
+// ctrl+←/→ on Windows and Linux, alt+b/f everywhere. Reported: ctrl+←/→ did
+// nothing on Windows.
+func TestWordKeysFollowTheSystem(t *testing.T) {
+	for goos, want := range map[string][2]string{
+		"darwin": {"alt+left alt+b", "alt+right alt+f"}, "windows": {"ctrl+left alt+b", "ctrl+right alt+f"},
+		"linux": {"ctrl+left alt+b", "ctrl+right alt+f"}, "freebsd": {"ctrl+left alt+b", "ctrl+right alt+f"},
+	} {
+		back, fwd := wordKeys(goos)
+		if got := [2]string{strings.Join(back, " "), strings.Join(fwd, " ")}; got != want {
+			t.Errorf("%s: word keys %q, want %q", goos, got, want)
 		}
 	}
+}
+
+// On this system's keys, the input moves by word. Run on Windows or Linux:
+// ctrl+←/→ (the macOS keys are checked through wordKeys above).
+func TestCtrlArrowsJumpByWord(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS moves by word with option+←/→")
+	}
+	col := func(m *tuiModel) int { li := m.input.LineInfo(); return li.StartColumn + li.ColumnOffset }
 	m := wrapTUI(t, 60)
+	m.input.SetValue("alpha beta gamma") // the cursor at the end
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlLeft})
+	if c := col(m); c != len("alpha beta ") {
+		t.Fatalf("ctrl+← from the end: column %d, want %d (the start of gamma)", c, len("alpha beta "))
+	}
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlLeft})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlRight})
+	if c := col(m); c != len("alpha beta") {
+		t.Errorf("ctrl+←, ctrl+← then ctrl+→: column %d, want %d (the end of beta)", c, len("alpha beta"))
+	}
+	// alt+b, the readline key, works here too.
+	m.input.SetValue("alpha beta gamma")
+	m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}, Alt: true})
+	if c := col(m); c != len("alpha beta ") {
+		t.Errorf("alt+b from the end: column %d, want %d", c, len("alpha beta "))
+	}
+	// alt+← is the macOS key, not this system's: it leaves the cursor alone.
 	m.input.SetValue("alpha beta gamma")
 	m.handleKey(tea.KeyMsg{Type: tea.KeyLeft, Alt: true})
-	if c := col(m); c != len("alpha beta ") {
-		t.Errorf("alt+← from the end: column %d, want %d", c, len("alpha beta "))
+	if c := col(m); c == len("alpha beta ") {
+		t.Errorf("alt+← jumped a word on %s, where it is not the system's word key", runtime.GOOS)
 	}
 }

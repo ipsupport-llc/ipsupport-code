@@ -2015,6 +2015,14 @@ func (m *tuiModel) runCommand(line string) (tea.Model, tea.Cmd) {
 			m.vp.SetContent("")
 		}
 		m.push(cDim.Render("cleared — fresh screen, same session"))
+	case "/continue":
+		// The note a cancelled or cut-off task ends with says "say 'continue'",
+		// and /continue is what people type (reported: it went to the model as
+		// text, and never completed with Tab). It sends just that, with
+		// whatever follows as what to do next.
+		text := strings.TrimSpace("continue " + rest)
+		m.push(cYou.Render("❯ ") + text)
+		return m, m.runTask(text)
 	case "/compact":
 		return m, m.startCompact(false, rest)
 	case "/plan":
@@ -3183,6 +3191,7 @@ var commandList = []cmdInfo{
 	{"/usage", "token history (day/week/month, by model); clear · purge <days> · retain <days>"},
 	{"/budget", "<usd>|off — cap estimated spend per run; refuses new tasks once hit"},
 	{"/jobs", "background sub-agent jobs: list · result <id> · kill <id>"},
+	{"/continue", "[what next] — go on with a task that was cancelled or cut off"},
 	{"/steer", "fold a note into a RUNNING task without stopping it (esc cancels)"},
 	{"/btw", "ask a quick side question mid-task — one-turn answer, no tools, task keeps going"},
 	{"/snip", "prompt templates: /snip <name> recalls into the input; save <name> [text]; list; rm <name>"},

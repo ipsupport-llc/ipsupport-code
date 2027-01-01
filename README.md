@@ -993,7 +993,8 @@ newline by hand. **Enter** submits. In text of several rows **↑ / ↓** move
 between them, wrapped rows of one long line included, and **Home / End** (fn+← /
 fn+→ on a Mac) go to the start and end of the line. **ctrl+← / ctrl+→** move by
 word (**⌥← / ⌥→** on a Mac; `word_keys` in the config changes that), and so do
-**alt+b / alt+f**.
+**alt+b / alt+f**. **ctrl+u** clears the input. **ctrl+c** quits on an empty
+input; with text typed it keeps the text and points to ctrl+u.
 
 Only a line that starts with one of the commands above is a command; anything
 else, a pasted `// comment` or a `/path` included, goes to the model as typed. A

@@ -1096,6 +1096,16 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	switch k.String() {
 	case "ctrl+c":
+		// Quits on an empty input. With text in the input it has the keys for,
+		// it keeps the text and says how to clear it (ctrl+u) — ctrl+c quit
+		// with a half-written message still in the box. With a panel up, it
+		// quits as before.
+		if (m.state == stIdle || m.state == stRunning) && m.input.Value() != "" {
+			m.noteSetting("ctrl+c", "", "", func(_, _ string) string {
+				return cDim.Render("  ctrl+u clears the input · ctrl+c quits once it is empty")
+			})
+			return m, nil
+		}
 		return m, tea.Quit
 	case "ctrl+r": // reverse-search the prompt history (from the idle prompt)
 		if m.state == stIdle && len(m.app.promptHist) > 0 {
@@ -3283,7 +3293,7 @@ var keyHelp = [][2]string{
 	{"ctrl+v", "paste a screenshot from the clipboard as [image #N] — sent with the message (macOS; text pastes as before); an image file dragged or pasted in as its path works anywhere"},
 	{"ctrl+x ctrl+s", "while a task runs: stop it and send what you typed (queued + input) at once"},
 	{"ctrl+x ctrl+x", "while a task runs: send what you typed into it — it lands on its next turn"},
-	{"ctrl+c", "quit"},
+	{"ctrl+c", "quit, on an empty input (with text typed it keeps it: ctrl+u clears)"},
 }
 
 // subagentHelp is the short sub-agent primer for /help.

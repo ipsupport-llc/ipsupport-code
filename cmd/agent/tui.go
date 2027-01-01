@@ -145,6 +145,9 @@ type tuiModel struct {
 	apHold   bool
 	apCall   *uiEvent
 	lateCall string
+	// lateAnswers are answers to approvals whose call (not a held shell call)
+	// was not in the log yet; routeCall gives them to it.
+	lateAnswers []lateAnswer
 	// lastSetting is the log line of the last setting changed (see
 	// noteSetting).
 	lastSetting *settingNote
@@ -195,7 +198,26 @@ type callRef struct {
 	outStart int
 	out      []string
 	denied   bool
+	approved bool   // someone was asked and said yes: its words are green
 	verdict  string // a call not allowed: its status line, in place of its result
+	// plain is a call other than a shell command or a web call (file, git, an
+	// MCP tool...): tracked so an approval can color its words, while its
+	// result is drawn as before (a file read highlighted, a diff...).
+	plain bool
+}
+
+// lateAnswer is an approval answered before its call was in the log: it is
+// given to the call when that comes in.
+type lateAnswer struct {
+	req      approvalReq
+	ok       bool
+	verdict  string
+	note     string
+	received int // how many calls came in since; dropped after a few
+	// start and row are its own "→ allowed" line in the log, taken out when
+	// the call comes.
+	start int
+	row   string
 }
 
 const defaultPlaceholder = "type a task, or /help"
@@ -3699,7 +3721,7 @@ func (m *tuiModel) renderEvent(e uiEvent) []string {
 		risk, _ := e.fields["risk"].(string)
 		if t == "run" {
 			if c := paramStr(e.fields["params"], "command"); c != "" {
-				return m.runCallLines(a, c, e.fields["params"], risk, cToolCall, cDim)
+				return m.runCallLines(c, e.fields["params"], risk, cToolCall.Render("  ⚙ run "+a), cDim)
 			}
 		}
 		detail := compactJSON(e.fields["params"])
@@ -3735,7 +3757,9 @@ func (m *tuiModel) renderEvent(e uiEvent) []string {
 		if isErr {
 			return outputLines(c, "✖", cErr)
 		}
-		return outputLines(c, "→", cOk)
+		// Output is not colored (a file query's values, a search's matches),
+		// as a shell command's is not: green says how a call went, on its words.
+		return outputLines(c, "→", lipgloss.NewStyle())
 	case "diff":
 		path, _ := e.fields["path"].(string)
 		d, _ := e.fields["diff"].(string)
@@ -4085,7 +4109,7 @@ const maxRunCallLines = 40
 // it: wrapped to the terminal, not clipped. Reported: a long Get-ChildItem path
 // was cut at 80 characters of JSON (backslashes doubled), and nothing could
 // show the rest, so what ran could not be checked.
-func (m *tuiModel) runCallLines(action, command string, params any, risk string, headStyle, bodyStyle lipgloss.Style) []string {
+func (m *tuiModel) runCallLines(command string, params any, risk string, words string, bodyStyle lipgloss.Style) []string {
 	extra := ""
 	if p, ok := params.(map[string]any); ok && len(p) > 1 {
 		rest := make(map[string]any, len(p)-1)
@@ -4096,7 +4120,7 @@ func (m *tuiModel) runCallLines(action, command string, params any, risk string,
 		}
 		extra = cDim.Render(" " + compactJSON(rest))
 	}
-	head := headStyle.Render("  ⚙ run "+action) + extra
+	head := words + extra // "⚙ run shell", already colored, with its status
 	if risk != "" {
 		head += cErr.Render("  ⚠ " + risk)
 	}
@@ -4245,7 +4269,8 @@ func runDetail(e uiEvent) string {
 }
 
 // tracksCall reports whether e is a call drawn as a tracked block (see
-// callRef): a shell command or a web call.
+// callRef) with its result: a shell command or a web call. Other calls are
+// tracked too, plain: only their words, for an approval to color.
 func tracksCall(e uiEvent) bool {
 	if e.kind != "tool_call" {
 		return false
@@ -4254,13 +4279,19 @@ func tracksCall(e uiEvent) bool {
 	return (t == "run" && paramStr(e.fields["params"], "command") != "") || t == "web"
 }
 
-// routeCall logs a shell or web call, or holds it, and reports whether e was
-// one. The call of the approval now waiting is held until it is answered; one
-// answered before it arrived is already in the log and is dropped; any other
-// is logged, and remembered in case its approval comes after it.
+// routeCall logs a call, or holds it, and reports whether e was one. The
+// call of the approval now waiting is held until it is answered; one answered
+// before it arrived is already in the log and is dropped; any other is
+// logged, and remembered in case its approval comes after it.
 func (m *tuiModel) routeCall(e uiEvent) bool {
-	if !tracksCall(e) {
+	if e.kind != "tool_call" {
 		return false
+	}
+	if !tracksCall(e) {
+		c := &callRef{e: e, plain: true}
+		m.logCall(c)
+		m.takeLateAnswer(c)
+		return true
 	}
 	if d := runDetail(e); d != "" {
 		if m.pending != nil && m.apHold && m.apCall == nil && m.pending.detail == d {
@@ -4280,7 +4311,9 @@ func (m *tuiModel) routeCall(e uiEvent) bool {
 			return true
 		}
 	}
-	m.logCall(&callRef{e: e})
+	c := &callRef{e: e}
+	m.logCall(c)
+	m.takeLateAnswer(c)
 	return true
 }
 
@@ -4295,25 +4328,34 @@ func (m *tuiModel) routeResult(e uiEvent) bool {
 	if e.kind != "observation" || len(m.runCalls) == 0 {
 		return false
 	}
-	c := m.runCalls[len(m.runCalls)-1]
-	if seq := e.fields["call_seq"]; seq != nil {
-		c = nil
-		for i := len(m.runCalls) - 1; i >= 0 && c == nil; i-- {
-			if m.runCalls[i].e.fields["call_seq"] == seq {
-				c = m.runCalls[i]
-			}
-		}
-		if c == nil {
-			return false
+	tool, _ := e.fields["tool"].(string)
+	var c *callRef
+	seq := e.fields["call_seq"]
+	for i := len(m.runCalls) - 1; i >= 0 && c == nil; i-- {
+		r := m.runCalls[i]
+		ct, _ := r.e.fields["tool"].(string)
+		switch {
+		case seq != nil && r.e.fields["call_seq"] == seq:
+			c = r
+		case seq == nil && r.obs == nil && ct == tool:
+			c = r // no number to pair by: the newest call of that tool still waiting
 		}
 	}
-	tool, _ := e.fields["tool"].(string)
+	if c == nil {
+		return false
+	}
 	ct, _ := c.e.fields["tool"].(string)
 	if c.obs != nil || tool != ct {
 		return false
 	}
 	c.obs = &e
 	latest := c == m.runCalls[len(m.runCalls)-1]
+	if c.plain {
+		// Its result is drawn as before (renderEvent), but a refusal: the
+		// call's words are red and its status line is in, so the tool's
+		// "edit x denied by user" would only repeat it.
+		return c.denied && c.out != nil && deniedResult(e)
+	}
 	if c.denied && c.out != nil {
 		if deniedResult(e) {
 			return true // its status line is already there; the "was not run: <command>" would repeat it
@@ -4356,48 +4398,82 @@ func (m *tuiModel) logCall(c *callRef) {
 	c.rows = m.callRows(c, true)
 	c.start = len(m.history)
 	m.runCalls = append(m.runCalls, c)
-	if len(m.runCalls) > 16 {
+	if len(m.runCalls) > 32 { // every call is tracked now, not only shell and web ones
 		m.runCalls = m.runCalls[1:]
 	}
 	m.push(c.rows...)
 }
 
-// callRows draws a tracked call: "⚙ run shell" / "⚙ web fetch" in the color
-// of how it went (green ran fine, red failed or was denied, the tool color
-// while it hasn't finished), the command bright while it is the newest call
-// and dim once a newer one is in the log.
+// callRows draws a tracked call. Every call's words ("⚙ run shell", "⚙ file
+// edit") are in the color of its approval: green when someone was asked and
+// said yes, red when it was refused, the tool color when nobody was asked.
+// How a shell or web call went ends its first line, in its own color:
+// "⚙ run shell: exit 0", "⚙ web fetch {"url":…}: failed". Reported: a file call got its
+// approval as a line of its own under it, while "run shell" took the color
+// of its exit code. The command is bright while it is the newest call and
+// dim once a newer one is in the log; a plain call's detail is always dim.
 func (m *tuiModel) callRows(c *callRef, latest bool) []string {
 	head := cToolCall
 	switch {
 	case c.denied:
 		head = cErr
-	case c.obs != nil:
+	case c.approved:
 		head = cOk
-		if isErr, _ := c.obs.fields["is_error"].(bool); isErr {
-			head = cErr
-		}
 	}
 	body := cDim
-	if latest {
+	if latest && !c.plain {
 		body = cBright
 	}
 	t, _ := c.e.fields["tool"].(string)
 	a, _ := c.e.fields["action"].(string)
 	risk, _ := c.e.fields["risk"].(string)
-	if t == "run" {
-		return m.runCallLines(a, paramStr(c.e.fields["params"], "command"), c.e.fields["params"], risk, head, body)
+	status := callStatus(c)
+	if t == "run" && !c.plain {
+		return m.runCallLines(paramStr(c.e.fields["params"], "command"), c.e.fields["params"], risk, head.Render("  ⚙ run "+a)+status, body)
 	}
-	line := head.Render("  ⚙ "+t+" "+a) + body.Render(" "+compactJSON(c.e.fields["params"]))
+	detail := compactJSON(c.e.fields["params"])
+	if t == "file" { // the content shows below as a diff; just name the path here
+		if p := paramStr(c.e.fields["params"], "path"); p != "" {
+			detail = p
+		}
+	}
+	line := head.Render("  ⚙ "+t+" "+a) + body.Render(" "+detail) + status
+	// Only when the scorer had something to say. A number on every routine
+	// call is noise, and noise is how a risk signal gets tuned out.
 	if risk != "" {
 		line += cErr.Render("  ⚠ " + risk)
 	}
 	return []string{line}
 }
 
+// callStatus is how a finished shell or web call went, for its first line:
+// ": exit N" (green for 0, red otherwise) from the shell result's first line
+// (internal/tool/run.go), else ": ok" or ": failed". "" while it runs, for a
+// refused call (its status line says so) and for plain calls, whose result
+// below says it.
+func callStatus(c *callRef) string {
+	if c.plain || c.denied || c.obs == nil {
+		return ""
+	}
+	isErr, _ := c.obs.fields["is_error"].(bool)
+	content, _ := c.obs.fields["content"].(string)
+	first, _, _ := strings.Cut(content, "\n")
+	switch {
+	case exitLine.MatchString(first):
+		if first == "exit 0" {
+			return cDim.Render(": ") + cOk.Render(first)
+		}
+		return cDim.Render(": ") + cErr.Render(first)
+	case isErr:
+		return cDim.Render(": ") + cErr.Render("failed")
+	}
+	return cDim.Render(": ") + cOk.Render("ok")
+}
+
 // resultLines draws a tracked call's output, uncolored: normal text while its
 // call is the newest, dim after; the marker says how it went. A shell result
 // starts with its "exit N" line (internal/tool/run.go), which is not output:
-// it is green for 0 and red otherwise.
+// it is on the call's own line (callStatus), so it is left out here.
 func resultLines(e uiEvent, content string, latest bool) []string {
 	style := cDim
 	if latest {
@@ -4408,16 +4484,15 @@ func resultLines(e uiEvent, content string, latest bool) []string {
 	if isErr {
 		marker = "✖"
 	}
-	out := outputLines(content, marker, style)
-	first, _, _ := strings.Cut(content, "\n")
-	if tool, _ := e.fields["tool"].(string); tool == "run" && exitLine.MatchString(first) {
-		status := cOk
-		if first != "exit 0" {
-			status = cErr
+	if first, rest, _ := strings.Cut(content, "\n"); exitLine.MatchString(first) {
+		if tool, _ := e.fields["tool"].(string); tool == "run" {
+			if strings.TrimSpace(rest) == "" {
+				return nil
+			}
+			content = rest
 		}
-		out[0] = cDim.Render("  "+marker+" ") + status.Render(first)
 	}
-	return out
+	return outputLines(content, marker, style)
 }
 
 var exitLine = regexp.MustCompile(`^exit -?\d+$`)
@@ -4515,7 +4590,7 @@ func (m *tuiModel) logAnswer(req approvalReq, ok bool, note string) {
 			call = &uiEvent{kind: "tool_call", fields: map[string]any{"tool": "run", "action": "shell", "params": params, "risk": req.risk}}
 			m.lateCall = req.detail
 		}
-		c := &callRef{e: *call, denied: !ok}
+		c := &callRef{e: *call, denied: !ok, approved: ok}
 		m.logCall(c)
 		switch {
 		case !ok:
@@ -4529,16 +4604,100 @@ func (m *tuiModel) logAnswer(req approvalReq, ok bool, note string) {
 		case note != "":
 			m.push(cDim.Render("    " + note))
 		}
-	case ok:
-		line := cDim.Render("  → ") + cOk.Render("allowed")
-		if note != "" {
-			line += cDim.Render(" · " + note)
-		}
-		m.push(line)
 	default:
-		m.push(cDim.Render("  → ") + cErr.Render(verdict))
+		// Any other call: its words turn green or red where they are, with a
+		// refusal's status line and the note under it — no "→ allowed" line of
+		// its own. One not in the log yet gets it when it comes (routeCall).
+		if c := m.callAnswered(req); c != nil {
+			m.answerCall(c, ok, verdict, note)
+			break
+		}
+		// No call of it in the log (a sub-agent's is drawn on its own line,
+		// or it has not come in yet): the answer gets a line of its own, taken
+		// back out if the call comes after all.
+		line := cDim.Render("  → ") + cErr.Render(verdict)
+		if ok {
+			line = cDim.Render("  → ") + cOk.Render("allowed")
+			if note != "" {
+				line += cDim.Render(" · " + note)
+			}
+		}
+		m.lateAnswers = append(m.lateAnswers, lateAnswer{req: req, ok: ok, verdict: verdict, note: note, start: len(m.history), row: line})
+		m.push(line)
 	}
 	m.apHold, m.apCall = false, nil
+}
+
+// callAnswered is the newest call in the log still waiting for the answer to
+// req, or nil.
+func (m *tuiModel) callAnswered(req approvalReq) *callRef {
+	for i := len(m.runCalls) - 1; i >= 0; i-- {
+		if c := m.runCalls[i]; c.obs == nil && !c.approved && !c.denied && asks(req, c.e) {
+			return c
+		}
+	}
+	return nil
+}
+
+// asks reports whether req is the approval the call e asks for: a shell call
+// by its command (and directory), a file call by its action and path (as the
+// file tool and the risk check ask), git by the tool, anything else by the
+// tool's name as the kind.
+func asks(req approvalReq, e uiEvent) bool {
+	t, _ := e.fields["tool"].(string)
+	a, _ := e.fields["action"].(string)
+	switch t {
+	case "run":
+		return req.kind == "run" && runDetail(e) == req.detail
+	case "file":
+		return req.kind == a && req.detail == paramStr(e.fields["params"], "path")
+	}
+	return req.kind == t
+}
+
+// answerCall gives c its answer: its words green or red, a refusal's status
+// line in place of its result, the note under it.
+func (m *tuiModel) answerCall(c *callRef, ok bool, verdict, note string) {
+	c.approved, c.denied = ok, !ok
+	m.redrawCall(c, c == m.runCalls[len(m.runCalls)-1])
+	switch {
+	case !ok:
+		c.verdict = verdict
+		c.outStart, c.out = len(m.history), m.resultRows(c, true)
+		m.push(c.out...)
+	case note != "":
+		m.push(cDim.Render("    " + note))
+	}
+}
+
+// takeLateAnswer gives c an answer that came in before it, if one did. An
+// answer waits for a few calls at most: past that its call is not coming
+// (a sub-agent's, drawn on its own line), and it would color the wrong one.
+func (m *tuiModel) takeLateAnswer(c *callRef) {
+	kept := m.lateAnswers[:0]
+	var found *lateAnswer
+	for i := range m.lateAnswers {
+		la := m.lateAnswers[i]
+		switch {
+		case found == nil && asks(la.req, c.e):
+			found = &la
+		case la.received < 4:
+			la.received++
+			kept = append(kept, la)
+		}
+	}
+	m.lateAnswers = kept
+	if found == nil {
+		return
+	}
+	// Its line goes; the call moves up into its place (replaceRows shifts it).
+	m.replaceRows(found.start, []string{found.row}, []string{})
+	for i := range m.lateAnswers {
+		if m.lateAnswers[i].start > found.start {
+			m.lateAnswers[i].start--
+		}
+	}
+	m.answerCall(c, found.ok, found.verdict, found.note)
 }
 
 // resultRows draws c's result: for a call that was not allowed, its one

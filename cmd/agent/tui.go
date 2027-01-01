@@ -100,6 +100,7 @@ type tuiModel struct {
 	preApprove    uiState         // state being interrupted when stApprove was entered — stRunning normally, or stIdle when a background job's approval is answered via ↑ while idle; restored when the approval is resolved
 	approveChoice bool            // selected Yes(true)/No(false) while answering an approval
 	approveBy     time.Time       // when the pending approval is denied for want of an answer (see approvalTimeout)
+	apArrived     time.Time       // when it came in (see focusApproval)
 	cfgCursor     int             // selected row in the /config panel (stConfig)
 	cfgPending    []stagedEdit    // /config changes made while a task ran; saved when it ends (staging.go)
 	cfgPhase      int             // stConfig sub-flow: cfgPhaseList, or an add-provider form field
@@ -732,7 +733,8 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.pending = &req
-		m.approveBy = time.Now().Add(approvalTimeout)
+		m.apArrived = time.Now()
+		m.approveBy = m.apArrived.Add(approvalTimeout)
 		// Do NOT fetch the next approval yet — that would overwrite m.pending and
 		// orphan this one's reply channel (a hang when the model batches calls).
 		// What is being ASKED lives in the approval panel pinned at the bottom
@@ -4456,14 +4458,20 @@ func (m *tuiModel) logAnswer(req approvalReq, ok bool, note string) {
 }
 
 // focusApproval moves the keys to the pending prompt (↑): the input greys
-// out and the request in the panel lights up. No is selected: ↑ is also the
-// key for the previous message, and an approval that landed just before it
-// would otherwise be one Enter from yes, unseen (found by review).
+// out and the request in the panel lights up. Yes is selected, so ↑ Enter
+// answers it: ↑ is the step that keeps typing from answering, and ↑ ← Enter
+// was one key too many (Stas). But ↑ is also the key for the previous
+// message, and a prompt that came in just before it would be one Enter from
+// yes, unseen (found by review): one younger than approvalFresh starts on No.
 func (m *tuiModel) focusApproval() {
 	m.preApprove = m.state
 	m.state = stApprove
-	m.approveChoice = false
+	m.approveChoice = time.Since(m.apArrived) >= approvalFresh
 }
+
+// approvalFresh is how long a prompt has been on screen before ↑ Enter may
+// approve it. A var so tests can set it.
+var approvalFresh = time.Second
 
 // unfocusApproval goes back to typing without answering (↓ or esc).
 func (m *tuiModel) unfocusApproval() {

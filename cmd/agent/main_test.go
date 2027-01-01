@@ -6732,11 +6732,24 @@ func TestApprovalFocusStartsOnYesUnlessJustArrived(t *testing.T) {
 	}
 
 	reply = ask(m)
-	m.apArrived = time.Now().Add(-2 * approvalFresh) // on screen a while
+	m.apShown = time.Now().Add(-2 * approvalFresh) // on screen a while
 	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
 	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
 	if ok := <-reply; !ok {
 		t.Error("↑ Enter did not approve a prompt that had been on screen; want Yes")
+	}
+
+	// Came in behind /config: new when the panel closes, however long ago.
+	m.state = stConfig
+	reply = ask(m)
+	m.apShown = time.Now().Add(-time.Minute) // a stale stamp must not count
+	m.Update(spinner.TickMsg{})              // a message with the panel still up
+	m.state = stRunning                      // the panel closes
+	m.Update(spinner.TickMsg{})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
+	m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if ok := <-reply; ok {
+		t.Error("↑ Enter approved a prompt that had been behind a panel until now; want No")
 	}
 }
 

@@ -346,14 +346,20 @@ func (m *tuiModel) stageCycle(key string) {
 		c.step(&s)
 	}
 	e.value = c.get(&s)
-	label := m.shadowLabel(key, s)
 	if e.value == c.get(&live) {
 		m.unstage(e)
-		m.push(cDim.Render("  " + key + " back to " + label + " — nothing staged"))
-		return
+	} else {
+		m.stage(e)
 	}
-	m.stage(e)
-	m.push(cDim.Render("  staged — " + key + " → " + label + " when the task ends"))
+	// One line for the row however many presses: it is rewritten while it is
+	// the last in the log (noteSetting), and stays in sight above the input
+	// until the task ends (stagedView).
+	m.noteSetting("staged "+key, m.shadowLabel(key, live), m.shadowLabel(key, s), func(from, to string) string {
+		if from == to {
+			return cDim.Render("  " + key + " back to " + to + " — nothing staged")
+		}
+		return cDim.Render("  staged — " + key + ": " + from + " → " + to + " when the task ends")
+	})
 }
 
 // applyStaged saves one staged edit once the task is over. It reports
@@ -455,6 +461,31 @@ func (m *tuiModel) applyStaged(e stagedEdit) (cmd tea.Cmd, rewire, ok bool) {
 		return cmd, false, false
 	}
 	return nil, false, false
+}
+
+// stagedView is the /config changes waiting for the task to end, pinned
+// above the input until they apply — one row, the rest in /config. They were
+// only said once, in the log, at the moment they were made, and on a long
+// task that line scrolled away long before it meant anything (reported).
+func (m *tuiModel) stagedView() []string {
+	if len(m.cfgPending) == 0 {
+		return nil
+	}
+	var parts []string
+	for _, e := range m.cfgPending {
+		label, live, _ := m.configRowView(e.key)
+		value, _ := m.stagedRowView(e.key, live)
+		switch {
+		case e.key == "removeprovider":
+			parts = append(parts, "remove "+e.prov)
+			continue
+		case value == "": // made for another connection than the one in use
+			value = e.value
+		}
+		parts = append(parts, label+" → "+value)
+	}
+	row := "  ⏳ when the task ends: " + strings.Join(parts, " · ") + "  (/config to change)"
+	return []string{cDim.Render(fitWidth(row, m.width))}
 }
 
 // stagedRowView is how a row with a staged change shows it: the value it

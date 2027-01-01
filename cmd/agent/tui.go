@@ -144,6 +144,9 @@ type tuiModel struct {
 	apHold   bool
 	apCall   *uiEvent
 	lateCall string
+	// lastSetting is the log line of the last setting changed (see
+	// noteSetting).
+	lastSetting *settingNote
 	// apLogged is whether the pending request went to the log whole, so the
 	// panel may say so when it cuts it; apLogEnd is where that copy ends, so
 	// a log cleared under it is noticed.
@@ -2699,6 +2702,7 @@ func (m *tuiModel) View() string {
 	for _, l := range m.steerView() {          // /btw asides, pinned above the input
 		below = append(below, fitWidth(l, m.width))
 	}
+	below = append(below, m.stagedView()...) // /config changes waiting for the task to end
 	below = append(below, m.queuedView()...) // pinned just above the input
 	input := m.input.View()
 	if m.state == stApprove {
@@ -2825,6 +2829,31 @@ func (m *tuiModel) topRule(frame lipgloss.Style) string {
 }
 
 // setColor changes the frame accent: a name, a raw 0-255 code, or cycle on empty.
+// settingNote is the log line of the last setting changed, kept so the next
+// change to the same setting rewrites it, from where it first was, instead
+// of adding a line. Reported: cycling the color wrote a line a press.
+type settingNote struct {
+	key, from string
+	at        int    // its index in m.history
+	row       string // as pushed
+}
+
+// noteSetting logs that key went from from to to, as format draws it. If the
+// last line in the log is this setting's own, it is rewritten instead, still
+// from the value it started at.
+func (m *tuiModel) noteSetting(key, from, to string, format func(from, to string) string) {
+	if n := m.lastSetting; n != nil && n.key == key && n.at == len(m.history)-1 {
+		row := format(n.from, to)
+		if m.replaceRows(n.at, []string{n.row}, []string{row}) != nil {
+			n.row = row
+			return
+		}
+	}
+	row := format(from, to)
+	m.lastSetting = &settingNote{key: key, from: from, at: len(m.history), row: row}
+	m.push(row)
+}
+
 func (m *tuiModel) setColor(arg string) {
 	arg = strings.ToLower(strings.TrimSpace(arg))
 	wasAccent, wasIdx := m.accent, m.accentIdx
@@ -2842,13 +2871,19 @@ func (m *tuiModel) setColor(arg string) {
 		m.push(cErr.Render("  could not persist: " + err.Error()))
 		return
 	}
-	m.push(lipgloss.NewStyle().Foreground(m.accent).Render("frame color → " + string(m.accent)))
+	style := lipgloss.NewStyle().Foreground(m.accent)
+	m.noteSetting("color", colorLabel(wasAccent), colorLabel(m.accent), func(from, to string) string {
+		if from == to {
+			return style.Render("frame color back to " + to)
+		}
+		return style.Render("frame color: " + from + " → " + to)
+	})
 }
 
 func (m *tuiModel) viewportHeight() int {
 	// The pinned queue region and the (variable-height) input both eat into the
 	// log height so nothing overflows the screen.
-	if h := m.height - chromeFixed - m.inputLines - len(m.queuedView()); h > 0 {
+	if h := m.height - chromeFixed - m.inputLines - len(m.queuedView()) - len(m.stagedView()); h > 0 {
 		return h
 	}
 	return 1
@@ -4130,8 +4165,8 @@ func (m *tuiModel) approvalTooTall(req approvalReq) bool {
 }
 
 // footerRows is how many rows View puts under the log besides the approval
-// panel: the sub-agents, the status line, thinking, /btw asides, the queue,
-// the input with its rules, and the bottom line.
+// panel: the sub-agents, the status line, thinking, /btw asides, staged
+// /config changes, the queue, the input with its rules, and the bottom line.
 func (m *tuiModel) footerRows() int {
 	var rows []string
 	if sub := m.renderSubs(); sub != "" {
@@ -4140,6 +4175,7 @@ func (m *tuiModel) footerRows() int {
 	rows = append(rows, "status")
 	rows = append(rows, m.thinkingView()...)
 	rows = append(rows, m.steerView()...)
+	rows = append(rows, m.stagedView()...)
 	rows = append(rows, m.queuedView()...)
 	top := "rule"
 	if m.app != nil { // the session's name is in it, and may run to more rows

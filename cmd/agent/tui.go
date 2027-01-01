@@ -27,6 +27,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
+	"github.com/rivo/uniseg"
 
 	"github.com/ipsupport-llc/ipsupport-code/internal/agent"
 	"github.com/ipsupport-llc/ipsupport-code/internal/config"
@@ -254,17 +256,9 @@ type modelsMsg struct { // /model result: lines to show, or setTo to switch mode
 }
 type mcpMsg struct{ text string } // /mcp result: the server/tool catalog
 
-// newTUIModel installs the UI bridge as the agent's tracer + approver, wires the
-// stack, and builds the model. Split out from runTUI so tests can drive it.
-func (a *app) newTUIModel(ctx context.Context) (*tuiModel, error) {
-	b := newBridge()
-	a.uiTracer = b
-	a.approver = b
-	a.tui = true // detect the context window off-thread, not inline
-	if err := a.wire(); err != nil {
-		return nil, err
-	}
-
+// newInput is the input box as the TUI sets it up (tests build it too: how it
+// wraps and which keys it takes are what they check). wordPref is word_keys.
+func newInput(wordPref string) textarea.Model {
 	in := textarea.New()
 	in.Placeholder = defaultPlaceholder
 	in.ShowLineNumbers = false
@@ -278,9 +272,55 @@ func (a *app) newTUIModel(ctx context.Context) (*tuiModel, error) {
 	})
 	// Enter submits (handled in handleKey); alt+enter / ctrl+j insert a newline.
 	in.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("alt+enter", "ctrl+j"))
+	back, fwd := wordKeys(runtime.GOOS, wordPref)
+	in.KeyMap.WordBackward = key.NewBinding(key.WithKeys(back...))
+	in.KeyMap.WordForward = key.NewBinding(key.WithKeys(fwd...))
 	in.FocusedStyle.CursorLine = lipgloss.NewStyle() // no full-width highlight bar
 	in.SetHeight(1)
 	in.Focus()
+	return in
+}
+
+// wordKeys are the keys that move the input's cursor a word back and forward.
+// By default, as the system's own text fields do: option+←/→ on macOS (where
+// ctrl+←/→ switch Spaces), ctrl+←/→ on Windows and Linux. The textarea binds
+// only the macOS ones on every system, so ctrl+←/→ did nothing on Windows
+// (reported), and alt+←/→ worked on Linux — word_keys "alt" keeps that, for
+// whoever relies on it; "ctrl" and "both" are the others, and anything else is
+// the default. alt+b/f, the readline keys, work in every mode, like ctrl+a/e —
+// and they are what macOS terminals send for option+←/→ over ssh to ipco on a
+// Linux host.
+func wordKeys(goos, pref string) (back, fwd []string) {
+	alt, ctrl := goos == "darwin", goos != "darwin"
+	switch strings.ToLower(strings.TrimSpace(pref)) {
+	case "alt":
+		alt, ctrl = true, false
+	case "ctrl":
+		alt, ctrl = false, true
+	case "both":
+		alt, ctrl = true, true
+	}
+	if ctrl {
+		back, fwd = append(back, "ctrl+left"), append(fwd, "ctrl+right")
+	}
+	if alt {
+		back, fwd = append(back, "alt+left"), append(fwd, "alt+right")
+	}
+	return append(back, "alt+b"), append(fwd, "alt+f")
+}
+
+// newTUIModel installs the UI bridge as the agent's tracer + approver, wires the
+// stack, and builds the model. Split out from runTUI so tests can drive it.
+func (a *app) newTUIModel(ctx context.Context) (*tuiModel, error) {
+	b := newBridge()
+	a.uiTracer = b
+	a.approver = b
+	a.tui = true // detect the context window off-thread, not inline
+	if err := a.wire(); err != nil {
+		return nil, err
+	}
+
+	in := newInput(a.cfg.WordKeys)
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Points
@@ -1056,6 +1096,16 @@ func (m *tuiModel) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	switch k.String() {
 	case "ctrl+c":
+		// Quits on an empty input. With text in the input it has the keys for,
+		// it keeps the text and says how to clear it (ctrl+u) — ctrl+c quit
+		// with a half-written message still in the box. With a panel up, it
+		// quits as before.
+		if (m.state == stIdle || m.state == stRunning) && m.input.Value() != "" {
+			m.noteSetting("ctrl+c", "", "", func(_, _ string) string {
+				return cDim.Render("  ctrl+u clears the input · ctrl+c quits once it is empty")
+			})
+			return m, nil
+		}
 		return m, tea.Quit
 	case "ctrl+r": // reverse-search the prompt history (from the idle prompt)
 		if m.state == stIdle && len(m.app.promptHist) > 0 {
@@ -1601,16 +1651,18 @@ func (m *tuiModel) steerable(text string) bool {
 
 // inputTakes reports whether a cursor key moves in the input rather than
 // scrolling the log or recalling history: Home and End whenever there is text,
-// ↑ and ↓ inside text of several lines until the cursor is on its first or
-// last line.
+// ↑ and ↓ inside text of several rows until the cursor is on its first or
+// last one. Rows, not lines: one long line wrapped over three rows is three
+// rows to walk (reported: ↑ in a wrapped line scrolled the log instead).
 func (m *tuiModel) inputTakes(key string) bool {
 	switch key {
 	case "home", "end":
 		return m.input.Value() != ""
 	case "up":
-		return m.input.LineCount() > 1 && m.input.Line() > 0
+		return m.input.Line() > 0 || m.input.LineInfo().RowOffset > 0
 	case "down":
-		return m.input.LineCount() > 1 && m.input.Line() < m.input.LineCount()-1
+		li := m.input.LineInfo()
+		return m.input.Line() < m.input.LineCount()-1 || li.RowOffset < li.Height-1
 	}
 	return false
 }
@@ -2903,26 +2955,94 @@ func (m *tuiModel) viewportHeight() int {
 // syncInputHeight sizes the input box to its content (wrapped rows across all
 // lines), capped at maxInputLines — so a multi-line paste or a long wrapped line
 // grows the box instead of scrolling on one line.
+//
+// Rows are counted as the textarea wraps (inputRows), and when the box changes
+// size with everything fitting, its scroll goes back to the top. Reported: at
+// the second row the first one scrolled out of sight for good. This runs after
+// the keystroke, so the textarea had already scrolled down a row to keep the
+// cursor in a box one row short — SetHeight keeps that scroll — and counting
+// characters over the width missed rows the word wrap adds.
 func (m *tuiModel) syncInputHeight() {
-	w := m.width - 4 - 2 // input width minus the 2-col prompt
-	if w < 1 {
-		w = 1
-	}
-	rows := 0
-	for _, ln := range strings.Split(m.input.Value(), "\n") {
-		rows += max(1, (lipgloss.Width(ln)+w-1)/w)
-	}
-	if rows < 1 {
-		rows = 1
-	}
-	if rows > maxInputLines {
-		rows = maxInputLines
-	}
+	total := inputRows(m.input.Value(), m.input.Width())
+	rows := min(max(total, 1), maxInputLines)
 	if rows != m.inputLines {
 		m.inputLines = rows
 		m.input.SetHeight(rows)
+		if total <= maxInputLines {
+			m.inputToTop()
+		}
 		m.syncViewport() // input height changed → re-fit the log
 	}
+}
+
+// inputToTop scrolls the input back to its first row, the cursor where it was.
+// The textarea has no call for it; Reset, under SetValue, is the one that
+// scrolls to the top, and the cursor is walked back to its line and column.
+func (m *tuiModel) inputToTop() {
+	line, li := m.input.Line(), m.input.LineInfo()
+	col := li.StartColumn + li.ColumnOffset
+	m.input.SetValue(m.input.Value()) // the cursor ends on the last line
+	for m.input.Line() > line {
+		m.input.CursorUp()
+	}
+	m.input.SetCursor(col)
+}
+
+// inputRows is how many rows the input's text takes in a textarea width
+// columns wide: the textarea's own word wrap (bubbles textarea.wrap, not
+// exported), counted. A word that does not fit moves to the next row whole,
+// and a row filled to the last column adds one for the cursor — both missed
+// by characters over the width. TestInputRowsMatchTheTextarea holds it to
+// what the textarea draws.
+func inputRows(value string, width int) int {
+	if width < 1 {
+		width = 1
+	}
+	n := 0
+	for _, ln := range strings.Split(value, "\n") {
+		n += wrappedRows([]rune(ln), width)
+	}
+	return n
+}
+
+// wrappedRows is textarea.wrap for one line, step for step, keeping only the
+// row being filled.
+func wrappedRows(runes []rune, width int) int {
+	var (
+		rows   = 1
+		line   []rune // the row being filled
+		word   []rune
+		spaces int
+	)
+	for _, r := range runes {
+		if unicode.IsSpace(r) {
+			spaces++
+		} else {
+			word = append(word, r)
+		}
+		if spaces > 0 {
+			if uniseg.StringWidth(string(line))+uniseg.StringWidth(string(word))+spaces > width {
+				rows++
+				line = nil
+			}
+			line = append(line, word...)
+			line = append(line, []rune(strings.Repeat(" ", spaces))...)
+			spaces, word = 0, nil
+		} else if uniseg.StringWidth(string(word))+runewidth.RuneWidth(word[len(word)-1]) > width {
+			// A word as wide as the row: it takes a row of its own.
+			if len(line) > 0 {
+				rows++
+				line = nil
+			}
+			line = append(line, word...)
+			word = nil
+		}
+	}
+	// The cursor's row: a row filled to the last column gets one after it.
+	if uniseg.StringWidth(string(line))+uniseg.StringWidth(string(word))+spaces >= width {
+		rows++
+	}
+	return rows
 }
 
 // queuedView renders the type-ahead queue pinned just above the input, so
@@ -3173,7 +3293,7 @@ var keyHelp = [][2]string{
 	{"ctrl+v", "paste a screenshot from the clipboard as [image #N] — sent with the message (macOS; text pastes as before); an image file dragged or pasted in as its path works anywhere"},
 	{"ctrl+x ctrl+s", "while a task runs: stop it and send what you typed (queued + input) at once"},
 	{"ctrl+x ctrl+x", "while a task runs: send what you typed into it — it lands on its next turn"},
-	{"ctrl+c", "quit"},
+	{"ctrl+c", "quit, on an empty input (with text typed it keeps it: ctrl+u clears)"},
 }
 
 // subagentHelp is the short sub-agent primer for /help.

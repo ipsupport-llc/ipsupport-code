@@ -989,9 +989,12 @@ Anything not starting with `/` is run as a task. Tab completes commands.
 The input is multi-line: paste a whole block (e.g. a YAML snippet) and it keeps
 its line breaks, the box grows and word-wraps instead of scrolling on one line,
 and **alt+enter** (or **ctrl+j**, or a `\` at the end and **Enter**) inserts a
-newline by hand. **Enter** submits. In text of several lines **↑ / ↓** move
-between its lines, and **Home / End** (fn+← / fn+→ on a Mac) go to the start and
-end of the line.
+newline by hand. **Enter** submits. In text of several rows **↑ / ↓** move
+between them, wrapped rows of one long line included, and **Home / End** (fn+← /
+fn+→ on a Mac) go to the start and end of the line. **ctrl+← / ctrl+→** move by
+word (**⌥← / ⌥→** on a Mac; `word_keys` in the config changes that), and so do
+**alt+b / alt+f**. **ctrl+u** clears the input. **ctrl+c** quits on an empty
+input; with text typed it keeps the text and points to ctrl+u.
 
 Only a line that starts with one of the commands above is a command; anything
 else, a pasted `// comment` or a `/path` included, goes to the model as typed. A
@@ -1173,6 +1176,12 @@ it for slow builds/test suites, or let the model pass a larger per-call `timeout
 before it counts as a no and the task goes on without that call (default 2m,
 at most a day; the "approval wait" row in `/config`). Only your global config
 sets it: a project's `.agent/config.json` can't.
+
+`word_keys` picks the arrows that move the input's cursor a word: by default
+the system's own, `⌥←/→` on macOS and `ctrl+←/→` on Windows and Linux;
+`"alt"` for `alt+←/→` everywhere (what Linux had before), `"ctrl"`, or
+`"both"`. `alt+b`/`alt+f` move by word in every mode. Read at startup, and
+only from your global config.
 
 On Windows, `run.shell` picks the shell commands run in: unset uses `pwsh` if
 installed, else Windows PowerShell; or set `pwsh`, `powershell` or `cmd`

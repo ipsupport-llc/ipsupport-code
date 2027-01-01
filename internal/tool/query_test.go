@@ -16,27 +16,12 @@ const queryJSON = `{
   "big": 12345678901234567890
 }`
 
-const queryYAML = `name: svc
-ports:
-  - 80
-  - 443
-defaults: &d
-  retries: 3
-prod:
-  <<: *d
-  region: eu-west-1
-1: one
-when: 2024-05-01T10:00:00Z
-`
-
 // query answers what a shell pipeline would (Get-Content | ConvertFrom-Json,
-// jq, yq), without running one and without asking: it only reads, inside the
+// jq), without running one and without asking: it only reads, inside the
 // workspace, like read. Reported: every JSON lookup was a run prompt.
-func TestFileQueryPicksValuesOutOfJSONAndYAML(t *testing.T) {
+func TestFileQueryPicksValuesOutOfJSON(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "package.json"), []byte("\xef\xbb\xbf"+queryJSON), 0o644)
-	os.WriteFile(filepath.Join(dir, "svc.yaml"), []byte(queryYAML), 0o644)
-	os.WriteFile(filepath.Join(dir, "many.yml"), []byte("a: 1\n---\na: 2\n"), 0o644)
 	os.WriteFile(filepath.Join(dir, "data.txt"), []byte(`{"k": "json in a .txt"}`), 0o644)
 	asked := 0
 	tl := fileToolFor(t, dir, "ask", approverFunc(func(_, _ string) bool { asked++; return false }))
@@ -58,11 +43,6 @@ func TestFileQueryPicksValuesOutOfJSONAndYAML(t *testing.T) {
 		{"package.json", ".items | length", "3"},
 		{"package.json", ".items[0] | type", "object"},
 		{"package.json", ".big", "12345678901234567890"}, // every digit kept
-		{"svc.yaml", ".ports[1]", "443"},
-		{"svc.yaml", ".prod.retries", "3"}, // merge key followed
-		{"svc.yaml", `.["1"]`, "one"},      // a non-string key as text
-		{"svc.yaml", ".when", "2024-05-01T10:00:00Z"},
-		{"many.yml", ".[1].a", "2"}, // several documents are a list
 		{"data.txt", ".k", "json in a .txt"},
 	} {
 		got, isErr := q(c.path, c.sel)
@@ -111,7 +91,30 @@ func TestFileQueryIsInferredFromSelect(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "p.json"), []byte(queryJSON), 0o644)
 	d := fileToolFor(t, dir, "allow", yes()).(*Domain)
-	if got := d.InferAction(map[string]any{"path": "p.json", "select": ".name"}); got != "query" {
-		t.Errorf("inferred %q, want query", got)
+	for _, sel := range []string{".name", ""} { // "" is the whole document
+		if got := d.InferAction(map[string]any{"path": "p.json", "select": sel}); got != "query" {
+			t.Errorf("select %q: inferred %q, want query", sel, got)
+		}
+	}
+}
+
+// What a query shows stays within read's budget however it is built: a
+// list at the bottom of deep nesting took its indentation on every line,
+// and a megabyte-long key came back whole in a missing-key error.
+func TestFileQueryOutputStaysBounded(t *testing.T) {
+	dir := t.TempDir()
+	deep := strings.Repeat(`{"a":`, 5000) + "[" + strings.Repeat("1,", 200000) + "1]" + strings.Repeat("}", 5000)
+	os.WriteFile(filepath.Join(dir, "deep.json"), []byte(deep), 0o644)
+	os.WriteFile(filepath.Join(dir, "key.json"), []byte(`{"`+strings.Repeat("k", 1<<20)+`": 1}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "yaml.yaml"), []byte("a: 1\n"), 0o644)
+	tl := fileToolFor(t, dir, "allow", yes())
+	for _, c := range []struct{ path, sel string }{{"deep.json", "."}, {"key.json", ".nope"}} {
+		r := tl.Call(context.Background(), "query", map[string]any{"path": c.path, "select": c.sel})
+		if len(r.Content) > maxReadBytes+200 {
+			t.Errorf("%s %s: %d bytes back, over read's %d", c.path, c.sel, len(r.Content), maxReadBytes)
+		}
+	}
+	if r := tl.Call(context.Background(), "query", map[string]any{"path": "yaml.yaml", "select": ".a"}); !r.IsError || !strings.Contains(r.Content, "not valid JSON") {
+		t.Errorf("a YAML file: %+v, want it refused as not JSON", r)
 	}
 }

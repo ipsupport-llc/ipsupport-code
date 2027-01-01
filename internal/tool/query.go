@@ -8,21 +8,17 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
-
-	"gopkg.in/yaml.v3"
 
 	"github.com/ipsupport-llc/ipsupport-code/internal/textutil"
 )
 
 // queryNote is the file query action's line in the tool help.
-const queryNote = `(JSON/YAML: ".a[0].b" ".x[*].id" "|keys")`
+const queryNote = `(JSON: ".a[0].b" ".x[*].id" "|keys")`
 
-// query reads a JSON or YAML file and returns the part select picks out —
+// query reads a JSON file and returns the part select picks out —
 // so a value in a big config or API dump needs neither a shell pipeline
 // (Get-Content | ConvertFrom-Json, jq) nor the whole file in context. Read
 // only and jailed like read, so it never asks.
@@ -62,82 +58,31 @@ func (f *fileTool) query(_ context.Context, a Args) Result {
 	if err != nil {
 		return Err(err.Error())
 	}
-	out := renderQueryValue(v)
-	if len(out) > maxReadBytes {
-		clipped, _ := textutil.Clip(out, maxReadBytes)
-		out = clipped + fmt.Sprintf("\n…[truncated; %d bytes total — select a narrower part]", len(out))
+	out, full := renderQueryValue(v, maxReadBytes)
+	if full {
+		out += "\n…[truncated — select a narrower part]"
 	}
 	return Ok(out)
 }
 
-// decodeData parses data as JSON or YAML: by the extension, and otherwise
-// JSON first, then YAML (which JSON is a subset of). A YAML file with
-// several documents is a list of them.
+// decodeData parses data as JSON. Not YAML: yaml.v3 compares a mapping's
+// keys pair by pair, so a checkout's 1 MB file with 100,000 keys in one
+// mapping took longer than 30 seconds, and 300 copies of one key made a
+// 2.4 MB error message (measured in review). encoding/json reads in one pass
+// and stops at 10,000 levels of nesting.
 func decodeData(path string, data []byte) (any, error) {
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")) // a BOM, as Windows tools write
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext != ".yaml" && ext != ".yml" {
-		var v any
-		dec := json.NewDecoder(bytes.NewReader(data))
-		dec.UseNumber() // big integers keep every digit
-		err := dec.Decode(&v)
-		if err == nil {
-			if _, extra := dec.Token(); extra == io.EOF {
-				return v, nil
-			}
-			err = errors.New("more than one JSON value in the file")
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber() // big integers keep every digit
+	err := dec.Decode(&v)
+	if err == nil {
+		if _, extra := dec.Token(); extra == io.EOF {
+			return v, nil
 		}
-		if ext == ".json" {
-			return nil, fmt.Errorf("%s is not valid JSON: %v", path, err)
-		}
+		err = errors.New("more than one JSON value in the file")
 	}
-	var docs []any
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	for {
-		var v any
-		err := dec.Decode(&v)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%s is not valid JSON or YAML: %v", path, err)
-		}
-		docs = append(docs, normalizeYAML(v))
-	}
-	switch len(docs) {
-	case 0:
-		return nil, nil
-	case 1:
-		return docs[0], nil
-	}
-	return docs, nil
-}
-
-// normalizeYAML turns what yaml.v3 decodes into what JSON decodes: maps with
-// string keys (a key like 1 or true becomes "1", "true") and timestamps as
-// text, so one query language works on both.
-func normalizeYAML(v any) any {
-	switch t := v.(type) {
-	case map[string]any:
-		for k, e := range t {
-			t[k] = normalizeYAML(e)
-		}
-		return t
-	case map[any]any:
-		m := make(map[string]any, len(t))
-		for k, e := range t {
-			m[fmt.Sprint(k)] = normalizeYAML(e)
-		}
-		return m
-	case []any:
-		for i, e := range t {
-			t[i] = normalizeYAML(e)
-		}
-		return t
-	case time.Time:
-		return t.Format(time.RFC3339Nano)
-	}
-	return v
+	return nil, fmt.Errorf("%s is not valid JSON: %v", path, err)
 }
 
 // qStep is one step of a select path: a key, an index, every element (*),
@@ -401,19 +346,110 @@ func keyList(m map[string]any, max int) string {
 		more = fmt.Sprintf(", … %d more", len(keys)-max)
 		keys = keys[:max]
 	}
-	return strings.Join(keys, ", ") + more
+	shown := make([]string, len(keys))
+	for i, k := range keys {
+		shown[i], _ = textutil.Clip(k, 80) // a key can be a megabyte long
+	}
+	return strings.Join(shown, ", ") + more
 }
 
-// renderQueryValue prints a result: a string as itself, anything else as
-// indented JSON (object keys sorted).
-func renderQueryValue(v any) string {
+// renderQueryValue prints a result in at most max bytes: a string as
+// itself, anything else as indented JSON (object keys sorted), and whether it
+// was cut. Written out piece by piece and stopped at max: encoding the whole
+// value first, a list at the bottom of deep nesting grew by its indentation
+// on every line, gigabytes from a 2 MB file (found by review).
+func renderQueryValue(v any, max int) (string, bool) {
+	w := &capWriter{max: max}
 	if s, ok := v.(string); ok {
-		return s
+		w.put(s)
+	} else {
+		w.value(v, 0)
 	}
+	return w.b.String(), w.full
+}
+
+// capWriter collects output up to max bytes, then drops the rest.
+type capWriter struct {
+	b    strings.Builder
+	max  int
+	full bool
+}
+
+func (w *capWriter) put(s string) {
+	if w.full {
+		return
+	}
+	if room := w.max - w.b.Len(); len(s) > room {
+		clipped, _ := textutil.Clip(s, room)
+		w.b.WriteString(clipped)
+		w.full = true
+		return
+	}
+	w.b.WriteString(s)
+}
+
+func (w *capWriter) indent(depth int) {
+	w.put("\n")
+	for range depth {
+		if w.full {
+			return
+		}
+		w.put("  ")
+	}
+}
+
+func (w *capWriter) value(v any, depth int) {
+	if w.full {
+		return
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		if len(t) == 0 {
+			w.put("{}")
+			return
+		}
+		w.put("{")
+		for i, k := range sortedKeys(t) {
+			if i > 0 {
+				w.put(",")
+			}
+			w.indent(depth + 1)
+			w.put(jsonScalar(k) + ": ")
+			w.value(t[k], depth+1)
+			if w.full {
+				return
+			}
+		}
+		w.indent(depth)
+		w.put("}")
+	case []any:
+		if len(t) == 0 {
+			w.put("[]")
+			return
+		}
+		w.put("[")
+		for i, e := range t {
+			if i > 0 {
+				w.put(",")
+			}
+			w.indent(depth + 1)
+			w.value(e, depth+1)
+			if w.full {
+				return
+			}
+		}
+		w.indent(depth)
+		w.put("]")
+	default:
+		w.put(jsonScalar(t))
+	}
+}
+
+// jsonScalar is v as JSON, with <, > and & left as they are.
+func jsonScalar(v any) string {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
 	if err := enc.Encode(v); err != nil {
 		return fmt.Sprint(v)
 	}

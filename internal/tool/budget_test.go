@@ -28,7 +28,13 @@ func TestCatalogTokenBudget(t *testing.T) {
 	// the price of the capability, not description sprawl — so the ceiling moves
 	// by what it actually cost and no more. The headroom is deliberately thin:
 	// the next tool to grow should have to justify itself the same way.
-	const maxBytes = 4600 // ~1150 tokens
+	//
+	// Raised from 4600 to fit file query: the catalog was at 4554, and the
+	// action with its select param and a 40-byte note adds 106. It replaces a shell pipeline per JSON/YAML
+	// lookup (Get-Content | ConvertFrom-Json, jq) — each a run call, an
+	// approval prompt and often the whole file in context — with one read-only
+	// call that returns just the value.
+	const maxBytes = 4660 // ~1165 tokens
 	if len(b) > maxBytes {
 		t.Errorf("catalog = %d bytes (~%d tok), over the %d-byte budget — trim a tool description", len(b), len(b)/4, maxBytes)
 	}

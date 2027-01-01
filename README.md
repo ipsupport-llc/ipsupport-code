@@ -1061,6 +1061,15 @@ edit at your own risk.)
   (`retain` auto-purges on startup) so the memory doesn't accrete junk forever.
 - **Code search.** The `file` tool's `search` action greps the workspace by regex
   (`file:line: match`), skipping VCS/dep/build dirs and binaries — no external `grep`.
+- **JSON lookups.** The `file` tool's `query` action returns one part of a
+  JSON file: `select=".scripts.test"`, `".items[0].name"`, `".items[*].id"`
+  (a list, one per element), `".[\"my-key\"]"`, `".items[-1]"`, and `| keys`,
+  `| length`, `| type` at the end. It only reads, inside the workspace like
+  `read`, so the policy never asks (the risk check still can), where
+  `Get-Content … | ConvertFrom-Json` or `jq` is a shell command and an approval
+  prompt. A wrong key gets back the keys that are there. Not a full jq: no
+  filters or `select()`. Not YAML: the one Go parser compares keys pair by
+  pair, and a checkout's file could stall it.
 - **Session memory.** Remembers your goals and its answers across turns and across
   restarts, kept per workspace **and per agent name** (`sessions/<name>.json` in the
   workspace's state directory).

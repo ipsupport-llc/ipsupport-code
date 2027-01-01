@@ -96,6 +96,10 @@ func TestFileQueryIsInferredFromSelect(t *testing.T) {
 			t.Errorf("select %q: inferred %q, want query", sel, got)
 		}
 	}
+	// An empty select beside a search's query is padding, not a query.
+	if got := d.InferAction(map[string]any{"path": ".", "query": "TODO", "select": ""}); got != "search" {
+		t.Errorf("query with an empty select: inferred %q, want search", got)
+	}
 }
 
 // What a query shows stays within read's budget however it is built: a

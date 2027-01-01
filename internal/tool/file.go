@@ -81,12 +81,14 @@ func NewFile(p *policy.Engine, ap Approver, snap Snapshotter) Tool {
 			switch {
 			case !isEmpty(p["content"]) || !isEmpty(p["edits"]) || !isEmpty(p["find"]):
 				return "" // looks like a write/edit — don't guess a mutation
-			case p["select"] != nil: // select "" is the whole document, a query too
+			case !isEmpty(p["select"]):
 				return "query"
 			case !isEmpty(p["query"]):
 				return "search"
 			case !isEmpty(p["pattern"]):
 				return "find"
+			case p["select"] != nil: // select "" is the whole document, a query too
+				return "query"
 			case !isEmpty(p["path"]):
 				return "read"
 			}

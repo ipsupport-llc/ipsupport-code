@@ -967,6 +967,7 @@ Anything not starting with `/` is run as a task. Tab completes commands.
 | `/context` | where the context goes: a grid of the window beside the system prompt, tool definitions, memory of earlier tasks, the task's own work, free room and the auto-compact point |
 | `/budget [usd]` | cap estimated spend per run — refuses new tasks once hit; `off` disables |
 | `/diff` | show uncommitted workspace changes (what the agent changed), colorized |
+| `/continue [what next]` | go on with a task that was cancelled or cut off — sends "continue" (and what you add) to the model; typed during a task, it waits for the task to end |
 | `/steer <note>` | fold a note into a **running** task without stopping it — lands on its next step, and the log shows when (esc cancels instead) |
 | `/btw <question>` | ask a quick side question mid-task — one-turn answer, **no tools**, the task keeps going |
 | `/snip [name]` | prompt templates — `/snip <name>` pulls a saved template into the input to edit & send; `save <name> [text]` (omit text → your last prompt) · `list` · `rm <name>` |
@@ -975,7 +976,7 @@ Anything not starting with `/` is run as a task. Tab completes commands.
 | `/new [name]` | start a NEW session (the old one stays in `/sessions`) |
 | `/clear` | wipe this session's context + the screen (same session) |
 | `/compact` | summarize the session so far to free up context |
-| `/color [name]` | change the TUI frame color (cycles if no name) |
+| `/color [name]` | change the TUI frame color (cycles if no name); applies at once, also during a task |
 | `/rename <name>` | rename the agent (saved in settings) |
 | `/sessions` | pick a saved session to switch to (`/sessions <name>` switches, `/sessions delete <name>` deletes) |
 | `/agents` | sub-agent profiles: `add` (LLM) / `add-tool` (external CLI) / `rm` / `exec` |

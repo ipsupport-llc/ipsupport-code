@@ -519,10 +519,12 @@ func (m *tuiModel) configRowView(key string) (label, value, hint string) {
 }
 
 // cfgLiveRows are the rows that do something NOW even while a task runs: they
-// only print, so there is nothing to defer and nothing to race. Not
-// approval_wait: it writes a.cfg, which a spawn copies on the task's goroutine,
-// so it is staged like the other rows and applies when the task ends.
-var cfgLiveRows = map[string]bool{"judge_criteria": true, "knowledge": true}
+// only print, or (color) only recolor the frame and save the color to disk
+// in a locked, atomic write, never touching a.cfg — as /color already does
+// during a task. Not approval_wait: it writes a.cfg, which a spawn copies on
+// the task's goroutine, so it is staged like the other rows and applies when
+// the task ends.
+var cfgLiveRows = map[string]bool{"judge_criteria": true, "knowledge": true, "color": true}
 
 // handleConfigKey routes a key in the /config panel.
 func (m *tuiModel) handleConfigKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1393,5 +1395,5 @@ func colorLabel(c lipgloss.Color) string {
 			return "▮ " + name
 		}
 	}
-	return "▮ " + code
+	return "▮ " + showControls(code) // a checkout's config may set it to anything
 }

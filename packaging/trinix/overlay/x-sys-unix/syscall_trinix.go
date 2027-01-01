@@ -769,7 +769,8 @@ func IoctlSetInt(fd int, req uint, value int) error {
 
 func IoctlSetPointerInt(fd int, req uint, value int) error { return IoctlSetInt(fd, req, value) }
 
-// PollFd is struct pollfd: an int and two shorts.
+// PollFd is what Go programs for other systems expect; the kernel's struct
+// pollfd is three longs, so Poll hands it those.
 type PollFd struct {
 	Fd      int32
 	Events  int16
@@ -777,13 +778,21 @@ type PollFd struct {
 }
 
 func Poll(fds []PollFd, timeout int) (n int, err error) {
-	var p unsafe.Pointer
-	if len(fds) > 0 {
-		p = unsafe.Pointer(&fds[0])
+	var few [8][3]int
+	k := few[:0]
+	for _, f := range fds {
+		k = append(k, [3]int{int(f.Fd), int(f.Events), 0})
 	}
-	r, _, e := syscall.Syscall(SYS_POLL, uintptr(p), uintptr(len(fds)), uintptr(timeout))
+	var p unsafe.Pointer
+	if len(k) > 0 {
+		p = unsafe.Pointer(&k[0])
+	}
+	r, _, e := syscall.Syscall(SYS_POLL, uintptr(p), uintptr(len(k)), uintptr(timeout))
 	if e != 0 {
 		return -1, e
+	}
+	for i := range fds {
+		fds[i].Revents = int16(k[i][2])
 	}
 	return int(r), nil
 }

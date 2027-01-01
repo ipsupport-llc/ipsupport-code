@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -44,6 +45,37 @@ func TestStagedConfigChangesArePinnedAboveTheInput(t *testing.T) {
 	m.applyPendingConfig()
 	if strings.Contains(ansi.Strip(m.View()), "⏳ when the task ends") {
 		t.Error("the pinned row outlived the changes it lists")
+	}
+}
+
+// A row staged several steps away is applied, when the task ends, by
+// pressing it that many times; the log gets one line for it, from where it
+// was to where it is. Reported: cancelling a task wrote a line a press.
+func TestAStagedRowAppliesInOneLine(t *testing.T) {
+	setHome(t, t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	m := newTestTUI(t)
+	m.state = stConfig
+	m.cancel = func() {}
+	cursorOn(m, "timeout")
+	for range 3 {
+		m.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	}
+	want, _ := m.staged("timeout")
+	label, from, _ := m.configRowView("timeout")
+	before := len(m.history)
+	m.cancel = nil
+	m.applyPendingConfig()
+	added := m.history[before:]
+	if len(added) != 2 { // the row's line, then "saved 1 staged /config change(s)"
+		t.Fatalf("applying wrote %d lines, want 2: %q", len(added), added)
+	}
+	_, to, _ := m.configRowView("timeout")
+	if got := ansi.Strip(added[0]); got != "  "+label+": "+from+" → "+to {
+		t.Errorf("row line = %q, want %q", got, "  "+label+": "+from+" → "+to)
+	}
+	if v := strconv.Itoa(m.app.cfg.Run.TimeoutSeconds); v != want.value {
+		t.Errorf("run timeout = %s after the task, want the staged %s", v, want.value)
 	}
 }
 

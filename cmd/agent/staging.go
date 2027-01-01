@@ -445,11 +445,21 @@ func (m *tuiModel) applyStaged(e stagedEdit) (cmd tea.Cmd, rewire, ok bool) {
 	}
 	if c, ok := cycleRows[e.key]; ok {
 		// The row's own activation, pressed until it lands: each press saves
-		// and says what it did (a few saves for a row several steps away),
-		// and a failed save rolls back — no progress, so it stops.
+		// (a few saves for a row several steps away), and a failed save rolls
+		// back — no progress, so it stops. On success the log gets one line,
+		// from where the row was to where it is, in place of what the presses
+		// said: some rows said it once a press (reported: ending a task with
+		// the color staged four steps away wrote four lines), some not at all.
+		at, start := len(m.history), m.liveShadow()
 		for range len(colorCycle) + 8 {
 			s := m.liveShadow()
 			if c.get(&s) == e.value {
+				if c.get(&start) != e.value { // it moved: one line, whatever the presses said
+
+					label, _, _ := m.configRowView(e.key)
+					line := cDim.Render("  " + label + ": " + m.shadowLabel(e.key, start) + " → " + m.shadowLabel(e.key, s))
+					m.replaceRows(at, slices.Clone(m.history[at:]), []string{line})
+				}
 				return cmd, false, true
 			}
 			_, cmd = m.activateConfigRow(e.key)

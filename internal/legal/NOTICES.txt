@@ -13,13 +13,13 @@ github.com/atotto/clipboard v0.1.4                     BSD-3-Clause
 github.com/aymanbagabas/go-osc52/v2 v2.0.1             MIT
 github.com/aymanbagabas/go-udiff v0.4.2                BSD-3-Clause AND MIT
 github.com/aymerick/douceur v0.2.0                     MIT
-github.com/bmatcuk/doublestar/v4 v4.10.7               MIT
+github.com/bmatcuk/doublestar/v4 v4.10.9               MIT
 github.com/charmbracelet/bubbles v1.0.1                MIT
 github.com/charmbracelet/bubbletea v1.3.11             MIT
 github.com/charmbracelet/colorprofile v0.4.1           MIT
 github.com/charmbracelet/glamour v1.0.1                MIT
 github.com/charmbracelet/lipgloss v1.1.1               MIT
-github.com/charmbracelet/x/ansi v0.12.2                MIT
+github.com/charmbracelet/x/ansi v0.12.4                MIT
 github.com/charmbracelet/x/cellbuf v0.0.15             MIT
 github.com/charmbracelet/x/exp/slice v0.0.0-20250327172914-2fdc97757edf MIT
 github.com/charmbracelet/x/term v0.2.2                 MIT
@@ -442,7 +442,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----- github.com/bmatcuk/doublestar/v4 v4.10.7 (MIT) ----
+---- github.com/bmatcuk/doublestar/v4 v4.10.9 (MIT) ----
 
 The MIT License (MIT)
 
@@ -586,7 +586,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----- github.com/charmbracelet/x/ansi v0.12.2 (MIT) ----
+---- github.com/charmbracelet/x/ansi v0.12.4 (MIT) ----
 
 MIT License
 
